@@ -1,62 +1,55 @@
 # MedBack
 
-وكيل ذكاء اصطناعي على تيليفون أندرويد، كايشغّل أوامر حقيقية في Termux بموافقتك.
+وكيل ذكاء اصطناعي على تيليفون أندرويد، وفيه لينكس ديالو مدموج فيه. ما كايتطلبش Termux ولا أي تطبيق آخر.
 
-An Android AI agent that runs real commands in Termux, with your approval before every command.
+An Android AI agent with its own Linux inside the app. No Termux, no second app, no permission in Settings.
 
-## What it does (0.1.0)
+## What is inside (0.2.0)
 
-- شات مع الموديل: أي مزود متوافق مع OpenAI (رابط + مفتاح + اسم الموديل).
-- موديل مجاني بلا مفتاح من البداية (Pollinations). الحد: جواب واحد كل 45 ثانية.
-- الموديل كايقترح أوامر فبلوك `run`. كل أمر كايبان ليك فكارت، وتقدر تشغّلو، تعدّلو، ولا ترفضو.
-- الأوامر كايتنفذو فـ Termux عبر RUN_COMMAND intent: bash حقيقي، python، git، ffmpeg، pkg.
-- الطرفية: تاب فيه طرفية يدوية على نفس Termux.
-- النتيجة (stdout / stderr / exit code) كاترجع للشات وكايتكمل بها الوكيل.
+- شات مع أي مزود متوافق مع OpenAI: رابط + مفتاح + اسم موديل. وموديل مجاني بلا مفتاح من البداية.
+- لينكس مدموج: Debian arm64 كايدور بـ proot، كايتفك من داخل الـAPK أول مرة كاتحل التطبيق.
+- الموديل كايقترح أوامر فبلوك `run`. كل أمر كايبان فكارت: تشغيل / تعديل / رفض. ما كايتنفذش بلا موافقتك.
+- طرفية داخل التطبيق: bash حقيقي على نفس اللينكس، والجلسة كاتبقى (cd والإعدادات كايبقاو).
+- `/sdcard` داخل اللينكس: مجلد خاص بالتطبيق بلا أي إذن، ولا التخزين الحقيقي إلا عطيتي الصلاحية.
 - المفتاح كايتخزن مشفّر فـ Android Keystore.
-
-## Install
-
-1. نصّب Termux من F-Droid: <https://f-droid.org/packages/com.termux/>
-2. فـ Termux:
-   ```
-   echo "allow-external-apps=true" >> ~/.termux/termux.properties
-   termux-reload-settings
-   ```
-3. فعّل الإذن: الإعدادات → التطبيقات → MedBack → الصلاحيات → صلاحيات إضافية → شغّل الأوامر في Termux
-4. حل MedBack → الإعدادات → فحص → خاصو يقول "Termux واجد والإذن معطى".
 
 ## Build
 
 بلا Gradle. aapt2 + javac + d8 + zipalign + apksigner.
 
 ```
-SDK=/path/to/android-sdk JAVA_HOME=/path/to/jdk17 ./build.sh
+tools/fetch-rootfs.sh     # app/assets/rootfs.tar.xz  (Debian arm64, pruned, xz)
+tools/fetch-proot.sh      # prebuilt/arm64-v8a/*.so   (proot from Termux packages)
+SDK=/path/android-sdk JAVA_HOME=/path/jdk17 ./build.sh
 ```
 
-المطلوب: build-tools 34، platform 32 (android.jar)، JDK 17.
+المطلوب: build-tools 34، platform 32 (android.jar)، JDK 17، و xz على الجهاز.
 
 ## Layout
 
 ```
 app/AndroidManifest.xml
-app/res/…                    resources + icons
+app/assets/rootfs.tar.xz          لينكس مضغوط (كايتولد بالسكريبت، ماشي فالجيت)
+app/res/…                         الموارد والأيقونة
 app/src/com/tahriyne/medback/
-    MainActivity.java        الواجهة كاملة: شات، طرفية، إعدادات
-    Protocol.java            صياغة الرسائل واستخراج أوامر ```run
-    Llm.java                 عميل OpenAI-compatible (HttpURLConnection)
-    Termux.java              RUN_COMMAND intent
-    CmdResultReceiver.java   استقبال stdout/stderr/exit
-    Prefs.java               الإعدادات + تشفير المفتاح
+    MainActivity.java             الواجهة: شات، طرفية، إعدادات، شاشة التفكيك
+    Env.java                      تفكيك اللينكس + تشغيل proot + جلسة bash
+    TarExtractor.java             قاري tar (ملفات، دلائل، symlinks، hardlinks، pax)
+    CountingInputStream.java      تقدم التفكيك
+    Fs.java / AndroidFs.java      symlink/link/chmod عبر android.system.Os
+    Protocol.java                 الرسائل واستخراج أوامر ```run
+    Llm.java                      عميل OpenAI-compatible
+    Prefs.java                    الإعدادات + تشفير المفتاح
+prebuilt/arm64-v8a/               proot + libtalloc + libandroid-shmem
+libs/xz-1.9.jar                   XZ (public domain)
 build.sh
 ```
 
 ## Known limits
 
-- ما كاينش streaming: الجواب كايوصل مرة وحدة.
-- ما كاينش تنفيذ متوازي: أمر واحد فكل مرة.
-- إلا تقتل العملية ديال التطبيق والامر باقي كايدور، النتيجة كاتضيع.
-- ما كاينش ملفات مشاريع ولا ذاكرة طويلة. النسخة 0.1.0 هي الأساس.
-
-## Package
-
-`com.tahriyne.medback` — ما تبدلوش، باش التحديثات يتنصبو فوق القديم.
+- proot ماشي روت حقيقي: ما كاينش systemd ولا خدمات نظامية، ولا kernel modules، ولا أجهزة.
+- الطرفية سطرية: vim/top وبرامج الشاشة الكاملة ما كايتصرفوش مزيان.
+- أمر واحد فكل مرة، وبلا streaming من الموديل.
+- إلا تقتل التطبيق والامر كايدور، الجلسة كاتسالي.
+- لينكس arm64 فقط.
+EOF

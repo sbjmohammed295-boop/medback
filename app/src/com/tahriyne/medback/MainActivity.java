@@ -6,19 +6,21 @@ import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
+import android.os.Build;
+import android.os.Environment;
+import android.provider.Settings;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.text.InputType;
-import android.text.method.LinkMovementMethod;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
-import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
+import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -27,15 +29,14 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.File;
-import java.io.FileOutputStream;
 import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
-public class MainActivity extends Activity implements CmdResultReceiver.Listener {
+public class MainActivity extends Activity implements Env.Listener {
 
     static final int C_BG = 0xFF0E1116;
     static final int C_CARD = 0xFF171C24;
@@ -48,9 +49,8 @@ public class MainActivity extends Activity implements CmdResultReceiver.Listener
     static final int C_WARN = 0xFFFFB020;
 
     Prefs prefs;
+    Env env;
     final ArrayList<Protocol.Msg> msgs = new ArrayList<>();
-    final HashMap<Integer, Protocol.Msg> running = new HashMap<>();
-    final HashMap<Integer, StringBuilder> termRunning = new HashMap<>();
     final Handler ui = new Handler(Looper.getMainLooper());
     final ExecutorService io = Executors.newSingleThreadExecutor();
 
@@ -62,31 +62,49 @@ public class MainActivity extends Activity implements CmdResultReceiver.Listener
     ScrollView termScroll;
     EditText termInput;
     TextView statusLine;
-
+    FrameLayout content;
     View tabChat, tabTerm, tabSettings;
     TextView btnChat, btnTerm, btnSettings;
 
     boolean busy = false;
-    int execSeq = 2000;
     int tab = 0;
+
+    // what the shell is currently running for
+    static final int RUN_NONE = 0;
+    static final int RUN_CHAT = 1;
+    static final int RUN_TERM = 2;
+    int runningFor = RUN_NONE;
+    final StringBuilder runningOut = new StringBuilder();
+    Protocol.Msg runningCard;
+
+    final StringBuilder termLog = new StringBuilder();
 
     @Override
     protected void onCreate(Bundle b) {
         super.onCreate(b);
         prefs = new Prefs(this);
-        CmdResultReceiver.setListener(this);
+        env = new Env(this);
         getWindow().getDecorView().setLayoutDirection(View.LAYOUT_DIRECTION_RTL);
         buildUi();
+        if (!env.ready()) {
+            showSetup();
+        } else {
+            boot();
+        }
+    }
+
+    void boot() {
         loadChat();
         if (msgs.isEmpty()) seed();
         rebuildChat();
         refreshStatus();
+        env.start(this);
     }
 
     @Override
     protected void onDestroy() {
         super.onDestroy();
-        CmdResultReceiver.setListener(null);
+        env.stop();
     }
 
     // ---------------------------------------------------------------- UI
@@ -117,6 +135,16 @@ public class MainActivity extends Activity implements CmdResultReceiver.Listener
         return t;
     }
 
+    Button button(String label, int bg, int fg) {
+        Button b = new Button(this);
+        b.setText(label);
+        b.setTextSize(13);
+        b.setTextColor(fg);
+        b.setBackground(round(bg, 12));
+        b.setAllCaps(false);
+        return b;
+    }
+
     void buildUi() {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
@@ -133,10 +161,10 @@ public class MainActivity extends Activity implements CmdResultReceiver.Listener
         root.addView(header, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        FrameLayout content = new FrameLayout(this);
+        content = new FrameLayout(this);
         root.addView(content, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
-        // chat tab
+        // chat
         LinearLayout chatWrap = new LinearLayout(this);
         chatWrap.setOrientation(LinearLayout.VERTICAL);
         chatScroll = new ScrollView(this);
@@ -159,10 +187,7 @@ public class MainActivity extends Activity implements CmdResultReceiver.Listener
         input.setMaxLines(5);
         input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE);
         inputRow.addView(input, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        sendBtn = new Button(this);
-        sendBtn.setText("صيفط");
-        sendBtn.setTextColor(Color.WHITE);
-        sendBtn.setBackground(round(C_ACC, 12));
+        sendBtn = button("صيفط", C_ACC, Color.WHITE);
         LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
         slp.setMargins(dp(6), 0, 0, 0);
@@ -172,7 +197,7 @@ public class MainActivity extends Activity implements CmdResultReceiver.Listener
                 ViewGroup.LayoutParams.MATCH_PARENT));
         tabChat = chatWrap;
 
-        // terminal tab
+        // terminal
         LinearLayout termWrap = new LinearLayout(this);
         termWrap.setOrientation(LinearLayout.VERTICAL);
         termScroll = new ScrollView(this);
@@ -186,7 +211,7 @@ public class MainActivity extends Activity implements CmdResultReceiver.Listener
         termRow.setOrientation(LinearLayout.HORIZONTAL);
         termRow.setPadding(dp(8), dp(6), dp(8), dp(8));
         termInput = new EditText(this);
-        termInput.setHint("أمر… (Termux)");
+        termInput.setHint("أمر… (bash داخل التطبيق)");
         termInput.setTextColor(C_TEXT);
         termInput.setHintTextColor(C_DIM);
         termInput.setTextSize(14);
@@ -195,31 +220,32 @@ public class MainActivity extends Activity implements CmdResultReceiver.Listener
         termInput.setPadding(dp(12), dp(8), dp(12), dp(8));
         termInput.setMaxLines(4);
         termRow.addView(termInput, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        Button runBtn = new Button(this);
-        runBtn.setText("شغّل");
-        runBtn.setTextColor(Color.WHITE);
-        runBtn.setBackground(round(C_ACC, 12));
+        Button runBtn = button("شغّل", C_ACC, Color.WHITE);
         LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
         rlp.setMargins(dp(6), 0, 0, 0);
         termRow.addView(runBtn, rlp);
+        Button stopBtn = button("إيقاف", C_CARD, C_ERR);
+        LinearLayout.LayoutParams stlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        stlp.setMargins(dp(6), 0, 0, 0);
+        termRow.addView(stopBtn, stlp);
         termWrap.addView(termRow);
         content.addView(termWrap, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT));
         tabTerm = termWrap;
 
-        // settings tab
+        // settings
         ScrollView setScroll = new ScrollView(this);
         LinearLayout setBox = new LinearLayout(this);
         setBox.setOrientation(LinearLayout.VERTICAL);
-        setBox.setPadding(dp(14), dp(10), dp(14), dp(20));
+        setBox.setPadding(dp(14), dp(10), dp(14), dp(24));
         buildSettings(setBox);
         setScroll.addView(setBox);
         content.addView(setScroll, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT));
         tabSettings = setScroll;
 
-        // bottom bar
         LinearLayout bar = new LinearLayout(this);
         bar.setOrientation(LinearLayout.HORIZONTAL);
         bar.setBackgroundColor(0xFF11161D);
@@ -238,6 +264,11 @@ public class MainActivity extends Activity implements CmdResultReceiver.Listener
 
         sendBtn.setOnClickListener(v -> onSend());
         runBtn.setOnClickListener(v -> onTerminalRun());
+        stopBtn.setOnClickListener(v -> {
+            env.stop();
+            appendTerm("\n[توقفت. كتب أي حاجة وأنا كنعاود نشغل الطرفية.]\n\n");
+            env.start(this);
+        });
         btnChat.setOnClickListener(v -> showTab(0));
         btnTerm.setOnClickListener(v -> showTab(1));
         btnSettings.setOnClickListener(v -> showTab(2));
@@ -262,11 +293,102 @@ public class MainActivity extends Activity implements CmdResultReceiver.Listener
 
     void refreshStatus() {
         String t = "الموديل: " + prefs.model();
-        if (!Termux.installed(this)) t += "  •  Termux: ما مثبتش";
-        else if (!Termux.hasPermission(this)) t += "  •  Termux: بلا إذن";
-        else t += "  •  Termux: واجد";
+        t += env.alive() ? "  •  لينكس: خدام" : "  •  لينكس: واقف";
         if (!prefs.hasApiKey()) t += "  •  بلا مفتاح (موديل مجاني)";
         statusLine.setText(t);
+    }
+
+    // ---------------------------------------------------------------- first run
+
+    void showSetup() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setGravity(Gravity.CENTER);
+        box.setPadding(dp(22), dp(22), dp(22), dp(22));
+        box.setBackgroundColor(C_BG);
+
+        TextView title = tv("كانجهزو لينكس ديالك", 20, C_TEXT);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setGravity(Gravity.CENTER);
+        box.addView(title);
+
+        TextView info = tv(
+                "هادي مرة وحدة. التطبيق فيه لينكس صغير (Debian) مدموج فيه، وغادي يتفك فالتخزين الداخلي ديال التطبيق.\n\n"
+                        + "الحجم بعد التفكيك: حوالي 85 ميغا. الوقت: من 20 لـ60 ثانية على تيليفون عادي.\n\n"
+                        + "ما كايتطلبش روت، وما كايتطلبش حتى تطبيق آخر. خاصك غير تسنى.",
+                13, C_DIM);
+        info.setGravity(Gravity.CENTER);
+        info.setPadding(0, dp(12), 0, dp(16));
+        box.addView(info);
+
+        final ProgressBar bar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        bar.setMax(100);
+        bar.setProgress(0);
+        box.addView(bar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(10)));
+
+        final TextView status = tv("كانبدا…", 12, C_ACC);
+        status.setGravity(Gravity.CENTER);
+        status.setPadding(0, dp(12), 0, 0);
+        box.addView(status);
+
+        final Button retry = button("عاود المحاولة", C_ACC, Color.WHITE);
+        retry.setVisibility(View.GONE);
+        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        rlp.setMargins(0, dp(16), 0, 0);
+        rlp.gravity = Gravity.CENTER;
+        box.addView(retry, rlp);
+
+        content.addView(box, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+
+        retry.setOnClickListener(v -> {
+            retry.setVisibility(View.GONE);
+            bar.setProgress(0);
+            status.setText("كانبدا…");
+            startUnpack(bar, status, retry);
+        });
+        startUnpack(bar, status, retry);
+    }
+
+    void startUnpack(final ProgressBar bar, final TextView status, final Button retry) {
+        io.execute(() -> {
+            env.unpack(new Env.Progress() {
+                long lastUi = 0;
+
+                @Override
+                public void onProgress(int pct, int files, String current) {
+                    long now = System.currentTimeMillis();
+                    if (now - lastUi < 120) return;
+                    lastUi = now;
+                    ui.post(() -> {
+                        bar.setProgress(pct);
+                        status.setText(pct + "%  •  " + files + " ملف");
+                    });
+                }
+
+                @Override
+                public void onDone(boolean ok, String error, int files, int failures) {
+                    ui.post(() -> {
+                        if (!ok) {
+                            bar.setProgress(0);
+                            status.setTextColor(C_ERR);
+                            status.setText("فشل التفكيك: " + error);
+                            retry.setVisibility(View.VISIBLE);
+                            return;
+                        }
+                        bar.setProgress(100);
+                        status.setTextColor(C_OK);
+                        status.setText("واجد. " + files + " ملف" + (failures > 0 ? " (" + failures + " تحذير)" : ""));
+                        ui.postDelayed(() -> {
+                            content.removeViewAt(content.getChildCount() - 1);
+                            boot();
+                            showTab(0);
+                        }, 600);
+                    });
+                }
+            });
+        });
     }
 
     // ---------------------------------------------------------------- settings
@@ -286,6 +408,7 @@ public class MainActivity extends Activity implements CmdResultReceiver.Listener
         presets.addView(presetChip("Gemini", "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", fBase));
         presets.addView(presetChip("DeepSeek", "https://api.deepseek.com/chat/completions", fBase));
         box.addView(presets);
+
         box.addView(label("اسم الموديل"));
         fModel = field(prefs.model(), InputType.TYPE_CLASS_TEXT);
         box.addView(fModel);
@@ -302,15 +425,9 @@ public class MainActivity extends Activity implements CmdResultReceiver.Listener
 
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
-        Button save = new Button(this);
-        save.setText("حفظ");
-        save.setTextColor(Color.WHITE);
-        save.setBackground(round(C_ACC, 12));
+        Button save = button("حفظ", C_ACC, Color.WHITE);
         row.addView(save);
-        Button test = new Button(this);
-        test.setText("جرّب الاتصال");
-        test.setTextColor(C_TEXT);
-        test.setBackground(round(C_CARD, 12));
+        Button test = button("جرّب الاتصال", C_CARD, C_TEXT);
         LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
         tlp.setMargins(dp(8), 0, 0, 0);
@@ -323,36 +440,44 @@ public class MainActivity extends Activity implements CmdResultReceiver.Listener
         fSystem.setTextSize(12);
         box.addView(fSystem);
 
-        box.addView(sectionTitle("Termux"));
-        TextView help = tv(termuxHelpText(), 12, C_DIM);
-        box.addView(help);
-        LinearLayout trow = new LinearLayout(this);
-        trow.setOrientation(LinearLayout.HORIZONTAL);
-        Button check = new Button(this);
-        check.setText("فحص");
-        check.setTextColor(C_TEXT);
-        check.setBackground(round(C_CARD, 12));
-        trow.addView(check);
-        Button perm = new Button(this);
-        perm.setText("طلب الإذن");
-        perm.setTextColor(Color.WHITE);
-        perm.setBackground(round(C_ACC, 12));
-        LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT);
-        plp.setMargins(dp(8), 0, 0, 0);
-        trow.addView(perm, plp);
-        Button install = new Button(this);
-        install.setText("نصّب Termux");
-        install.setTextColor(C_TEXT);
-        install.setBackground(round(C_CARD, 12));
+        box.addView(sectionTitle("اللينكس اللي داخل التطبيق"));
+        box.addView(tv(
+                "هاد لينكس معزول داخل التطبيق: Debian arm64 كايدور بـ proot. ماشي روت حقيقي، وماشي نظام كامل.\n\n"
+                        + "• كايخدم: bash، apt، python، git، ffmpeg، وأي حاجة عادية.\n"
+                        + "• ما كايخدمش: systemd والخدمات النظامية، تحميل kernel modules، وأي حاجة كاتحتاج روت حقيقي أو أجهزة.\n"
+                        + "• المجلد /sdcard داخل اللينكس: بلا أي إذن كايبان مجلد خاص بالتطبيق "
+                        + "(Android/data/com.tahriyne.medback/files/shared). إلا عطيتي صلاحية الملفات، كايولي التخزين الحقيقي ديال التيليفون.\n"
+                        + "• كولشي كايبقى فالتخزين الداخلي ديال التطبيق. إلا مسحت التطبيق، كايمشي معاه.",
+                12, C_DIM));
+
+        LinearLayout erow = new LinearLayout(this);
+        erow.setOrientation(LinearLayout.HORIZONTAL);
+        Button restart = button("إعادة تشغيل الطرفية", C_CARD, C_TEXT);
+        erow.addView(restart);
+        Button reinstall = button("إعادة تنصيب البيئة", C_CARD, C_WARN);
         LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
         ilp.setMargins(dp(8), 0, 0, 0);
-        trow.addView(install, ilp);
-        box.addView(trow);
+        erow.addView(reinstall, ilp);
+        box.addView(erow);
 
-        TextView about = tv("\nMedBack 0.1.0 — وكيل على التيليفون. كل أمر كايتعرض عليك قبل التنفيذ.", 11, C_DIM);
-        box.addView(about);
+        LinearLayout frow = new LinearLayout(this);
+        frow.setOrientation(LinearLayout.HORIZONTAL);
+        Button files = button("صلاحية الملفات (اختياري)", C_CARD, C_TEXT);
+        frow.addView(files);
+        Button where = button("وين /sdcard؟", C_CARD, C_DIM);
+        LinearLayout.LayoutParams wlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        wlp.setMargins(dp(8), 0, 0, 0);
+        frow.addView(where, wlp);
+        box.addView(frow);
+
+        files.setOnClickListener(v -> askFiles());
+        where.setOnClickListener(v -> toast(env.realStorage()
+                ? "/sdcard = التخزين الحقيقي ديال التيليفون"
+                : "/sdcard = مجلد خاص بالتطبيق (بلا صلاحية)"));
+
+        box.addView(tv("\nMedBack 0.2.0 — لينكس مدموج، وكل أمر كايتعرض عليك قبل التنفيذ.", 11, C_DIM));
 
         save.setOnClickListener(v -> {
             int max = parseInt(fMax.getText().toString(), 1200);
@@ -385,33 +510,53 @@ public class MainActivity extends Activity implements CmdResultReceiver.Listener
             });
         });
 
-        check.setOnClickListener(v -> {
-            String s;
-            if (!Termux.installed(this)) s = "Termux ما مثبتش.";
-            else if (!Termux.hasPermission(this)) s = "Termux مثبت، ولكن الإذن ما معطاش.";
-            else s = "Termux واجد والإذن معطى.";
-            toast(s);
+        restart.setOnClickListener(v -> {
+            env.stop();
+            appendTerm("\n[إعادة تشغيل…]\n\n");
+            env.start(this);
+            toast("كانعاود نشغل الطرفية");
         });
 
-        perm.setOnClickListener(v -> {
-            if (!Termux.installed(this)) {
-                toast("نصب Termux أولا");
-                return;
-            }
-            requestPermissions(new String[]{Termux.PERM}, 7);
-        });
-
-        install.setOnClickListener(v -> {
-            try {
-                startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("https://f-droid.org/packages/com.termux/")));
-            } catch (Throwable t) {
-                toast("ما قدرتش نفتح الرابط");
-            }
+        reinstall.setOnClickListener(v -> {
+            toast("غادي نمسح البيئة ونعاود نفكها");
+            env.wipe();
+            showSetup();
         });
     }
 
+    void askFiles() {
+        if (Build.VERSION.SDK_INT >= 30) {
+            try {
+                Intent i = new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                        Uri.parse("package:" + getPackageName()));
+                startActivity(i);
+                toast("عطي الصلاحية، من بعد دوس «إعادة تشغيل الطرفية».");
+                return;
+            } catch (Throwable ignored) {
+            }
+            try {
+                startActivity(new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION));
+                return;
+            } catch (Throwable ignored) {
+            }
+            toast("ما قدرتش نفتح إعدادات الصلاحية");
+        } else {
+            requestPermissions(new String[]{
+                    android.Manifest.permission.READ_EXTERNAL_STORAGE,
+                    android.Manifest.permission.WRITE_EXTERNAL_STORAGE}, 9);
+        }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int code, String[] perms, int[] res) {
+        super.onRequestPermissionsResult(code, perms, res);
+        boolean ok = res.length > 0 && res[0] == 0;
+        toast(ok ? "تعطات الصلاحية. دوس «إعادة تشغيل الطرفية»." : "الصلاحية ما تعطاتش.");
+    }
+
     Button presetChip(String label, final String url, final EditText target) {
-        Button b = smallButton(label, C_CARD, C_TEXT);
+        Button b = button(label, C_CARD, C_TEXT);
+        b.setTextSize(11);
         b.setOnClickListener(v -> {
             target.setText(url);
             toast("تحط الرابط. كتب اسم الموديل كما هو عند المزود.");
@@ -455,22 +600,12 @@ public class MainActivity extends Activity implements CmdResultReceiver.Listener
         Toast.makeText(this, s, Toast.LENGTH_LONG).show();
     }
 
-    @Override
-    public void onRequestPermissionsResult(int code, String[] perms, int[] res) {
-        super.onRequestPermissionsResult(code, perms, res);
-        boolean ok = res.length > 0 && res[0] == 0;
-        toast(ok ? "الإذن تعطى" : "الإذن ما تعطاش. ديرو من إعدادات النظام.");
-        refreshStatus();
-    }
-
     // ---------------------------------------------------------------- chat render
 
     void rebuildChat() {
         if (chatBox == null) return;
         chatBox.removeAllViews();
-        for (int i = 0; i < msgs.size(); i++) {
-            chatBox.addView(renderMsg(i));
-        }
+        for (int i = 0; i < msgs.size(); i++) chatBox.addView(renderMsg(i));
         chatScroll.post(() -> chatScroll.fullScroll(View.FOCUS_DOWN));
         saveChat();
     }
@@ -545,7 +680,7 @@ public class MainActivity extends Activity implements CmdResultReceiver.Listener
                 if (!hasPendingCmd()) callModel();
             });
         } else if ("running".equals(m.status)) {
-            card.addView(tv("كايتنفذ ف Termux…", 12, C_ACC));
+            card.addView(tv("كايتنفذ…", 12, C_ACC));
         } else if ("rejected".equals(m.status)) {
             card.addView(tv("مرفوض — ما تنفذش.", 12, C_DIM));
         } else if ("done".equals(m.status)) {
@@ -567,10 +702,11 @@ public class MainActivity extends Activity implements CmdResultReceiver.Listener
         ed.setBackground(round(0xFF0B0F14, 8));
         ed.setPadding(dp(8), dp(8), dp(8), dp(8));
         ed.setMaxLines(8);
-        card.addView(ed, 0 + 1);
+        card.addView(ed, 1);
         ed.requestFocus();
-        toast("عدّل الأمر من بعد دوس «تشغيل» باش يتنفذ بالنسخة المعدلة.");
-        View.OnClickListener saveEdit = v -> {
+        toast("عدّل الأمر، من بعد دوس «حفظ التعديل».");
+        Button apply = smallButton("حفظ التعديل", C_ACC, Color.WHITE);
+        apply.setOnClickListener(v -> {
             String c = ed.getText().toString().trim();
             if (c.isEmpty()) {
                 toast("الأمر خاوي");
@@ -578,18 +714,13 @@ public class MainActivity extends Activity implements CmdResultReceiver.Listener
             }
             m.command = c;
             rebuildChat();
-        };
-        Button apply = smallButton("حفظ التعديل", C_ACC, Color.WHITE);
-        apply.setOnClickListener(saveEdit);
+        });
         card.addView(apply);
     }
 
     Button smallButton(String label, int bg, int fg) {
-        Button b = new Button(this);
-        b.setText(label);
+        Button b = button(label, bg, fg);
         b.setTextSize(12);
-        b.setTextColor(fg);
-        b.setBackground(round(bg, 10));
         b.setPadding(dp(10), dp(4), dp(10), dp(4));
         b.setMinWidth(0);
         b.setMinimumWidth(0);
@@ -649,9 +780,7 @@ public class MainActivity extends Activity implements CmdResultReceiver.Listener
                 sendBtn.setEnabled(true);
                 sendBtn.setText("صيفط");
                 if (!r.ok) {
-                    Protocol.Msg e = new Protocol.Msg("assistant", r.error);
-                    e.kind = Protocol.KIND_ERROR;
-                    msgs.add(e);
+                    addError(r.error);
                     rebuildChat();
                     return;
                 }
@@ -678,45 +807,39 @@ public class MainActivity extends Activity implements CmdResultReceiver.Listener
     void approve(final int index) {
         final Protocol.Msg m = msgs.get(index);
         if (!"pending".equals(m.status)) return;
-        if (!Termux.installed(this)) {
+        if (env.busy()) {
+            toast("كاين أمر باقي كايدور. تسنى ولا دوس «إيقاف».");
+            return;
+        }
+        if (!env.alive()) {
             m.status = "failed";
-            addError(termuxHelpText());
+            addError("الطرفية ماشي خدامة. دوز لتاب الطرفية ودوس «إيقاف» باش نعاود نشغلها.");
             rebuildChat();
             return;
         }
-        if (!Termux.hasPermission(this)) {
-            m.status = "failed";
-            addError("الإذن ديال «تشغيل الأوامر في Termux» ما معطاش.\n"
-                    + "دير: الإعدادات → التطبيقات → MedBack → الصلاحيات → صلاحيات إضافية → شغّل الأوامر في Termux.\n"
-                    + "أو دوس «طلب الإذن» ف تاب الإعدادات.");
-            rebuildChat();
-            return;
-        }
-        final int id = ++execSeq;
         m.status = "running";
-        running.put(id, m);
+        runningCard = m;
+        runningOut.setLength(0);
+        runningFor = RUN_CHAT;
+        appendTerm("$ " + m.command + "\n");
         rebuildChat();
-        String err = Termux.start(this, m.command, id);
-        if (err != null) {
-            running.remove(id);
+        try {
+            env.exec(m.command);
+        } catch (Throwable t) {
+            runningFor = RUN_NONE;
             m.status = "failed";
-            addError("ما قدرتش نرسل الأمر لـ Termux: " + err + "\n\n" + termuxHelpText());
+            addError("ما قدرتش نشغل الأمر: " + t.getMessage());
             rebuildChat();
             return;
         }
         ui.postDelayed(() -> {
-            Protocol.Msg still = running.get(id);
-            if (still != null) {
-                still.status = "failed";
-                Protocol.Msg e = new Protocol.Msg("assistant",
-                        "ما وصلاتش نتيجة من Termux. تحقق أن allow-external-apps=true في ~/.termux/termux.properties "
-                                + "ومن بعد termux-reload-settings، وأن Termux باقي مفتوح ولا ما تقتلوش النظام.");
-                e.kind = Protocol.KIND_ERROR;
-                msgs.add(e);
-                running.remove(id);
+            if (runningFor == RUN_CHAT && runningCard == m) {
+                runningFor = RUN_NONE;
+                m.status = "failed";
+                addError("الأمر طوّل بزاف (أكثر من 5 دقايق). دوز لتاب الطرفية ودوس «إيقاف» إلا بغيتي تحبسو.");
                 rebuildChat();
             }
-        }, 240000);
+        }, 300000);
     }
 
     void addError(String text) {
@@ -734,66 +857,83 @@ public class MainActivity extends Activity implements CmdResultReceiver.Listener
         return false;
     }
 
+    // ---------------------------------------------------------------- shell events
+
     @Override
-    public void onCommandResult(int execId, String stdout, String stderr, int exitCode, String errmsg) {
+    public void onOutput(String text) {
         ui.post(() -> {
-            Protocol.Msg m = running.remove(execId);
-            if (m != null) {
-                m.status = "done";
-                String out = stdout == null ? "" : stdout;
-                if (stderr != null && !stderr.isEmpty()) out += (out.isEmpty() ? "" : "\n") + "[stderr]\n" + stderr;
-                if (errmsg != null && !errmsg.isEmpty()) out += "\n[termux] " + errmsg;
+            appendTerm(text);
+            if (runningFor == RUN_CHAT) {
+                runningOut.append(text);
+                if (runningOut.length() > 60000) {
+                    runningOut.delete(0, runningOut.length() - 60000);
+                }
+            }
+        });
+    }
+
+    @Override
+    public void onExit(int code) {
+        ui.post(() -> {
+            if (runningFor == RUN_CHAT && runningCard != null) {
+                Protocol.Msg card = runningCard;
+                card.status = "done";
+                runningCard = null;
+                runningFor = RUN_NONE;
                 Protocol.Msg res = new Protocol.Msg("user", "");
                 res.kind = Protocol.KIND_RESULT;
+                String out = runningOut.toString().trim();
                 res.output = out.isEmpty() ? "(بلا خرج)" : out;
-                res.exitCode = exitCode;
+                res.exitCode = code;
+                runningOut.setLength(0);
                 msgs.add(res);
                 rebuildChat();
                 if (!hasPendingCmd()) callModel();
-                return;
+            } else {
+                appendTerm("\n[exit " + code + "]\n");
             }
-            StringBuilder tb = termRunning.remove(execId);
-            if (tb != null) {
-                if (stdout != null && !stdout.isEmpty()) tb.append(stdout);
-                if (stderr != null && !stderr.isEmpty()) tb.append("\n[stderr]\n").append(stderr);
-                if (errmsg != null && !errmsg.isEmpty()) tb.append("\n[termux] ").append(errmsg);
-                tb.append("\n[exit ").append(exitCode).append("]\n\n");
-                renderTerminal();
+        });
+    }
+
+    @Override
+    public void onDead(String reason) {
+        ui.post(() -> {
+            refreshStatus();
+            appendTerm("\n[" + reason + "]\n");
+            boolean lastIsSame = !msgs.isEmpty()
+                    && Protocol.KIND_ERROR.equals(msgs.get(msgs.size() - 1).kind)
+                    && reason.equals(msgs.get(msgs.size() - 1).text);
+            if (!lastIsSame && runningFor == RUN_NONE) {
+                addError(reason + "\nدوز لتاب الطرفية ودوس «إيقاف» باش نعاود نشغل اللينكس.");
+                rebuildChat();
+            }
+            if (runningFor == RUN_CHAT && runningCard != null) {
+                runningCard.status = "failed";
+                runningCard = null;
+                runningFor = RUN_NONE;
+                addError("الطرفية تسدات والأمر ما كملش. دوز لتاب الطرفية ودوس «إيقاف» باش نعاود نشغلها.");
+                rebuildChat();
             }
         });
     }
 
     // ---------------------------------------------------------------- terminal tab
 
-    final StringBuilder termLog = new StringBuilder();
+    boolean renderPending = false;
 
-    void onTerminalRun() {
-        final String cmd = termInput.getText().toString().trim();
-        if (cmd.isEmpty()) return;
-        if (!Termux.installed(this)) {
-            termLog.append(termuxHelpText()).append("\n");
+    void appendTerm(String s) {
+        termLog.append(s);
+        if (termLog.length() > 200000) termLog.delete(0, termLog.length() - 200000);
+        if (renderPending) return;
+        renderPending = true;
+        ui.postDelayed(() -> {
+            renderPending = false;
             renderTerminal();
-            return;
-        }
-        if (!Termux.hasPermission(this)) {
-            termLog.append("الإذن ما معطاش. دوز من الإعدادات → طلب الإذن.\n\n");
-            renderTerminal();
-            return;
-        }
-        termInput.setText("");
-        termLog.append("$ ").append(cmd).append("\n");
-        final int id = ++execSeq;
-        termRunning.put(id, termLog);
-        renderTerminal();
-        String err = Termux.start(this, cmd, id);
-        if (err != null) {
-            termRunning.remove(id);
-            termLog.append("خطأ: ").append(err).append("\n\n");
-            renderTerminal();
-        }
+        }, 90);
     }
 
     void renderTerminal() {
+        if (termBox == null) return;
         termBox.removeAllViews();
         TextView t = tv(termLog.toString(), 12, 0xFFC8D3E0);
         t.setTypeface(Typeface.MONOSPACE);
@@ -802,16 +942,27 @@ public class MainActivity extends Activity implements CmdResultReceiver.Listener
         termScroll.post(() -> termScroll.fullScroll(View.FOCUS_DOWN));
     }
 
-    // ---------------------------------------------------------------- help text
-
-    String termuxHelpText() {
-        return "خطوات Termux (مرة وحدة):\n"
-                + "1. نصب Termux من F-Droid: f-droid.org/packages/com.termux — ماشي من Play Store، النسخة ديال تما قديمة وما كاتقبلش الأوامر من برا.\n"
-                + "2. حل Termux وكتب هاد الأمر:\n"
-                + "   echo \"allow-external-apps=true\" >> ~/.termux/termux.properties\n"
-                + "3. من بعد: termux-reload-settings\n"
-                + "4. فعّل الإذن لـ MedBack: الإعدادات → التطبيقات → MedBack → الصلاحيات → صلاحيات إضافية → شغّل الأوامر في Termux.\n"
-                + "5. رجع لـ MedBack ودوس «فحص».";
+    void onTerminalRun() {
+        final String cmd = termInput.getText().toString().trim();
+        if (cmd.isEmpty()) return;
+        if (!env.alive()) {
+            appendTerm("[الطرفية واقفة، كانعاود نشغلها…]\n");
+            env.start(this);
+            return;
+        }
+        if (env.busy()) {
+            toast("كاين أمر باقي كايدور");
+            return;
+        }
+        termInput.setText("");
+        appendTerm("$ " + cmd + "\n");
+        runningFor = RUN_TERM;
+        try {
+            env.exec(cmd);
+        } catch (Throwable t) {
+            runningFor = RUN_NONE;
+            appendTerm("خطأ: " + t.getMessage() + "\n");
+        }
     }
 
     // ---------------------------------------------------------------- persistence
@@ -857,16 +1008,10 @@ public class MainActivity extends Activity implements CmdResultReceiver.Listener
 
     void seed() {
         msgs.add(new Protocol.Msg("assistant",
-                "أهلا محمد. أنا MedBack، الوكيل ديالك على التيليفون.\n\n"
-                        + "كانخدم ب Termux: أوامر حقيقية، bash، python، git، ffmpeg. كل أمر كنقترحو كايبان ليك هنا، "
+                "أهلا محمد. أنا MedBack، واللينكس ديالك دابا داخل التطبيق، ماشي تطبيق آخر.\n\n"
+                        + "عندك Debian صغير كايدور بـ proot: bash، apt، python، git، ffmpeg. كل أمر كنقترحو كايبان ليك هنا، "
                         + "وما كايتنفذش حتى تدوس «تشغيل».\n\n"
-                        + "دابا كاتخدم بالموديل المجاني بلا مفتاح. منين بغيتي تحط المفتاح ديالك (أي مزود متوافق مع OpenAI) "
-                        + "دير من تاب الإعدادات.\n\n"
-                        + "كتب ليا شنو بغيتي نديرو."));
-        if (!Termux.installed(this)) {
-            addError("Termux ما مثبتش، وهادشي ضروري باش الأوامر تخدم.\n\n" + termuxHelpText());
-        } else if (!Termux.hasPermission(this)) {
-            addError("Termux مثبت ولكن الإذن ما معطاش.\n\n" + termuxHelpText());
-        }
+                        + "دابا كاتخدم بالموديل المجاني بلا مفتاح. منين بغيتي تحط المفتاح ديالك (أي مزود متوافق مع OpenAI) دير من الإعدادات.\n\n"
+                        + "كتب ليا شنو بغيتي نديرو، ولا دوز لتاب الطرفية وكتب الأوامر بيدك."));
     }
 }
