@@ -13,6 +13,17 @@ An Android AI agent with its own Linux inside the app. No Termux, no second app,
 - `/sdcard` داخل اللينكس: مجلد خاص بالتطبيق بلا أي إذن، ولا التخزين الحقيقي إلا عطيتي الصلاحية.
 - المفتاح كايتخزن مشفّر فـ Android Keystore.
 
+
+## Rules that never change
+
+**كل أمر كايبان ليك وكايتسنى دوسة «تشغيل». ما كاينش ولا غادي يكون شي إعداد كايخلي الوكيل يشغل أوامر بلا موافقتك.**
+
+The per-command approval card is mandatory in every version. There is no setting, flag, "trusted mode"
+or convenience switch that lets the agent run a command without the user's tap - not with the free
+keyless provider, and not after the user adds their own API key. Commands come from a model, and on a
+free provider the prompt can be shaped by text that lands in the chat, so an auto-run switch would be
+a hole built on purpose. If a request for one ever arrives, it goes to the main agent, not into a build.
+
 ## Build
 
 بلا Gradle. aapt2 + javac + d8 + zipalign + apksigner.
@@ -53,3 +64,18 @@ build.sh
 - إلا تقتل التطبيق والامر كايدور، الجلسة كاتسالي.
 - لينكس arm64 فقط.
 EOF
+
+## Distribution obligations (if MedBack is ever published or shared)
+
+The bundled Debian rootfs and proot are not ours to relicense. Before any public release or public repo:
+
+- proot is GPLv2: ship the licence text and the corresponding source for the exact binary we ship
+  (termux/proot, version in `tools/fetch-proot.sh`), or a written offer to provide it.
+- libtalloc is LGPLv3+, libandroid-shmem is MIT: keep their notices with the binaries.
+- The Debian rootfs contains hundreds of packages under their own licences: include
+  `/usr/share/doc/*/copyright` for what we ship (we prune the docs, so the Debian copyright file and
+  the package list must be added back to the distribution), plus a note that we modified the image.
+- XZ for Java is public domain.
+
+`THIRD-PARTY.md` lists where each part comes from. Nothing in the build changes for this; it is a
+packaging step for the day it is published.

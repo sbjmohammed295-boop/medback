@@ -804,6 +804,14 @@ public class MainActivity extends Activity implements Env.Listener {
         });
     }
 
+    /**
+     * The only way a command ever runs: the user taps تشغيل on the card.
+     *
+     * Do not add a "run without asking" setting, a trusted mode, or an auto-approve path here,
+     * in any future version. The command text comes from a model, and on the free keyless provider
+     * the prompt can be shaped by text that lands in the chat. An auto-run switch would be a hole
+     * we built ourselves. See the Rules section in README.md.
+     */
     void approve(final int index) {
         final Protocol.Msg m = msgs.get(index);
         if (!"pending".equals(m.status)) return;
