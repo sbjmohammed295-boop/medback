@@ -105,6 +105,12 @@ public class Env {
             mkdirs(new File(root, "root"));
             mkdirs(new File(root, "tmp"));
             mkdirs(new File(root, "sdcard"));
+            File bash = new File(root, "usr/bin/bash");
+            if (!bash.isFile()) {
+                cb.onDone(false, "الملفات تفكوا ولكن bash ما لقيتوش فالبيئة. عاود المحاولة، وإلا عاود نصّب التطبيق.",
+                        tx.files(), tx.failures());
+                return;
+            }
             writeFile(new File(root, MARKER), "medback rootfs v1\n");
             cb.onDone(true, null, tx.files(), tx.failures());
         } catch (Throwable t) {
@@ -131,6 +137,53 @@ public class Env {
         }
     }
 
+    /** Creates missing merged-usr links and the ELF loader link. */
+    public static String repair(File root) {
+        StringBuilder log = new StringBuilder();
+        String[][] links = {{"bin", "usr/bin"}, {"sbin", "usr/sbin"}, {"lib", "usr/lib"}, {"lib64", "usr/lib64"}};
+        for (String[] l : links) {
+            File link = new File(root, l[0]);
+            File target = new File(root, l[1]);
+            if (!target.isDirectory()) continue;
+            if (isLink(link)) {
+                if (!link.exists()) {
+                    link.delete();
+                } else {
+                    continue;
+                }
+            } else if (link.isDirectory()) {
+                continue;
+            }
+            try {
+                android.system.Os.symlink(l[1], link.getAbsolutePath());
+                log.append(l[0]).append(": created\n");
+            } catch (Throwable t) {
+                log.append(l[0]).append(": refused (").append(t.getMessage()).append(")\n");
+            }
+        }
+        File loader = new File(root, "usr/lib/ld-linux-aarch64.so.1");
+        File real = new File(root, "usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1");
+        if (!loader.exists() && real.exists()) {
+            try {
+                if (isLink(loader)) loader.delete();
+                android.system.Os.symlink("aarch64-linux-gnu/ld-linux-aarch64.so.1", loader.getAbsolutePath());
+                log.append("loader: created\n");
+            } catch (Throwable t) {
+                log.append("loader: refused (").append(t.getMessage()).append(")\n");
+            }
+        }
+        return log.toString();
+    }
+
+    static boolean isLink(File f) {
+        try {
+            return (android.system.Os.lstat(f.getAbsolutePath()).st_mode & android.system.OsConstants.S_IFMT)
+                    == android.system.OsConstants.S_IFLNK;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
     public void wipe() {
         stop();
         deleteTree(rootfsDir());
@@ -146,6 +199,7 @@ public class Env {
             return false;
         }
         File root = rootfsDir();
+        repair(root);
         String proot = prootPath();
         if (!new File(proot).exists()) {
             l.onDead("ملف proot ما لقيتوش فالتطبيق. عاود نصّب التطبيق.");
@@ -158,13 +212,27 @@ public class Env {
             cmd.add("-0");
             cmd.add("--kill-on-exit");
             cmd.add("-r");
-            cmd.add(root.getAbsolutePath());
+            String rootPath;
+            try {
+                rootPath = root.getCanonicalPath();
+            } catch (Throwable t) {
+                rootPath = root.getAbsolutePath();
+            }
+            cmd.add(rootPath);
             cmd.add("-b");
             cmd.add("/dev");
             cmd.add("-b");
             cmd.add("/proc");
             cmd.add("-b");
             cmd.add("/sys");
+            String[][] merged = {{"usr/bin", "/bin"}, {"usr/sbin", "/sbin"}, {"usr/lib", "/lib"}, {"usr/lib64", "/lib64"}};
+            for (String[] m : merged) {
+                File real = new File(root, m[0]);
+                if (real.isDirectory()) {
+                    cmd.add("-b");
+                    cmd.add(real.getAbsolutePath() + ":" + m[1]);
+                }
+            }
             String shared = sharedPath();
             if (shared != null) {
                 cmd.add("-b");
@@ -172,14 +240,7 @@ public class Env {
             }
             cmd.add("-w");
             cmd.add("/root");
-            cmd.add("/usr/bin/env");
-            cmd.add("-i");
-            cmd.add("HOME=/root");
-            cmd.add("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
-            cmd.add("TERM=xterm");
-            cmd.add("LANG=C.UTF-8");
-            cmd.add("TMPDIR=/tmp");
-            cmd.add("/bin/bash");
+            cmd.add("/usr/bin/bash");
 
             ProcessBuilder pb = new ProcessBuilder(cmd);
             pb.directory(root);
@@ -188,6 +249,14 @@ public class Env {
             e.put("LD_LIBRARY_PATH", ctx.getApplicationInfo().nativeLibraryDir);
             e.put("PROOT_TMP_DIR", ctx.getCacheDir().getAbsolutePath());
             e.put("PROOT_NO_SECCOMP", "1");
+            // proot execs its own static loader to run guest ELFs; the one compiled into Termux's
+            // build lives under /data/data/com.termux/... which does not exist here
+            e.put("PROOT_LOADER", ctx.getApplicationInfo().nativeLibraryDir + "/libprootloader.so");
+            e.put("HOME", "/root");
+            e.put("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
+            e.put("TERM", "xterm-256color");
+            e.put("LANG", "C.UTF-8");
+            e.put("TMPDIR", "/tmp");
 
             proc = pb.start();
             stdin = proc.getOutputStream();
@@ -210,7 +279,8 @@ public class Env {
      */
     public String sharedPath() {
         try {
-            if (android.os.Build.VERSION.SDK_INT >= 30 && android.os.Environment.isExternalStorageManager()) {
+            if (ctx.checkSelfPermission(android.Manifest.permission.READ_EXTERNAL_STORAGE)
+                    == android.content.pm.PackageManager.PERMISSION_GRANTED) {
                 File real = new File("/storage/emulated/0");
                 if (real.isDirectory()) return real.getAbsolutePath();
             }
@@ -229,9 +299,6 @@ public class Env {
 
     public boolean realStorage() {
         try {
-            if (android.os.Build.VERSION.SDK_INT >= 30) {
-                return android.os.Environment.isExternalStorageManager();
-            }
             return ctx.checkSelfPermission(android.Manifest.permission.READ_EXTERNAL_STORAGE)
                     == android.content.pm.PackageManager.PERMISSION_GRANTED;
         } catch (Throwable t) {

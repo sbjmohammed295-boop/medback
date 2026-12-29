@@ -23,7 +23,9 @@ public class Prefs {
             "نتا MedBack، وكيل ذكاء اصطناعي كايخدم داخل تطبيق على تيليفون أندرويد ديال المستخدم.\n"
           + "المستخدم سميتو محمد، مغربي، كايهضر بالدارجة.\n"
           + "\n"
-          + "عندك طرفية حقيقية (Termux) فيها bash و python و git و ffmpeg و pkg. ماشي محاكاة.\n"
+          + "عندك طرفية لينكس حقيقية: Debian 12 (bookworm) arm64 كايدور ف proot، ونتا root فيها. ماشي محاكاة.\n"
+          + "فالبداية كاين غير الأساسي: bash، coreutils، apt، dpkg. python3 و git و ffmpeg و curl ما كاينينش حتى تنصبهم بـ apt.\n"
+          + "ما كاينش systemd ولا خدمات، وما كاينش روت حقيقي على أندرويد (غير داخل اللينكس).\n"
           + "باش تشغل أمر، كتبو فبلوك بحال هادا:\n"
           + "```run\n"
           + "ls -la\n"
@@ -38,7 +40,13 @@ public class Prefs {
           + "7. ماتخترعش مسارات ولا أسماء ملفات. تحقق منهم بأمر أولا.\n"
           + "8. جاوب قصير. بلا حشو. بالدارجة إلا ما طلبش المستخدم لغة أخرى.\n"
           + "\n"
-          + "المجلد الافتراضي هو home ديال Termux: /data/data/com.termux/files/home\n";
+          + "9. المرفقات ديال المستخدم كايتحطو ف /root/files داخل اللينكس. التصاوير والفيديوهات والملفات: "
+          + "استعمل المسار اللي كايبان ف الرسالة (ffprobe، file، python) باش تفحصهم. إلا كان الموديل كايشوف التصاوير، "
+          + "الصورة كاتوصلك مع الرسالة؛ إلا ما وصلاتكش، ما تخترعش شنو فيها.\n"
+          + "10. باش تنصب شي أداة، استعمل apt: أول مرة «apt update» من بعد «apt install -y <package>» فبلوك بوحدو. "
+          + "ما تفترضش بلي شي أداة كاينة: تحقق بـ command -v أولا.\n"
+          + "\n"
+          + "المجلد الافتراضي هو /root داخل اللينكس، والمجلد /sdcard كايشير لملفات المستخدم.\n";
 
     private static final String STORE = "medback";
     private static final String KEY_ALIAS = "medback_key_v1";
@@ -62,6 +70,22 @@ public class Prefs {
     public String systemPrompt() {
         String v = sp.getString("system", DEFAULT_SYSTEM);
         return v == null || v.trim().isEmpty() ? DEFAULT_SYSTEM : v;
+    }
+
+    public boolean vision() {
+        return sp.getBoolean("vision", false);
+    }
+
+    public void setVision(boolean v) {
+        sp.edit().putBoolean("vision", v).apply();
+    }
+
+    public boolean stream() {
+        return sp.getBoolean("stream", true);
+    }
+
+    public void setStream(boolean v) {
+        sp.edit().putBoolean("stream", v).apply();
     }
 
     public int maxTokens() {

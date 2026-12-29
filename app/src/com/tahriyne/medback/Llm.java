@@ -12,10 +12,101 @@ import java.net.URL;
 /** Minimal OpenAI-compatible chat client. Works with any base URL that speaks /chat/completions. */
 public class Llm {
 
+    private static volatile HttpURLConnection active;
+
+    /** Aborts the request in flight; the reader thread turns it into an error callback. */
+    public static void cancel() {
+        try {
+            HttpURLConnection c = active;
+            if (c != null) c.disconnect();
+        } catch (Throwable ignored) {
+        }
+    }
+
     public static class Reply {
         public String text = "";
         public String error = null;
         public boolean ok = false;
+    }
+
+    public interface StreamCb {
+        /** Called on the network thread for every chunk of text. */
+        void onDelta(String text);
+
+        /** Called once at the end: either the full text, or the error. */
+        void onDone(String fullText, String error, boolean streamed);
+    }
+
+    /**
+     * Streams when the provider supports it, falls back to one JSON reply when it does not.
+     * Never throws: errors land in the callback.
+     */
+    public static void chatStream(final String baseUrl, final String apiKey, final String model,
+                                  final JSONArray messages, final int maxTokens, final int timeoutSec,
+                                  final boolean wantStream, final StreamCb cb) {
+        HttpURLConnection c = null;
+        try {
+            JSONObject body = new JSONObject();
+            body.put("model", model);
+            body.put("messages", messages);
+            body.put("max_tokens", maxTokens);
+            body.put("stream", wantStream);
+
+            URL u = new URL(baseUrl);
+            c = (HttpURLConnection) u.openConnection();
+            c.setRequestMethod("POST");
+            c.setConnectTimeout(20000);
+            c.setReadTimeout(Math.max(30, timeoutSec) * 1000);
+            c.setDoOutput(true);
+            c.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+            c.setRequestProperty("Accept", wantStream ? "text/event-stream, application/json" : "application/json");
+            active = c;
+            if (apiKey != null && !apiKey.isEmpty()) c.setRequestProperty("Authorization", "Bearer " + apiKey);
+
+            byte[] out = body.toString().getBytes("UTF-8");
+            c.setFixedLengthStreamingMode(out.length);
+            OutputStream os = c.getOutputStream();
+            os.write(out);
+            os.flush();
+            os.close();
+
+            int code = c.getResponseCode();
+            String ctype = c.getContentType() == null ? "" : c.getContentType().toLowerCase();
+            if (code < 200 || code >= 300) {
+                String raw = readAll(c.getErrorStream());
+                cb.onDone(null, friendlyError(code, raw), false);
+                return;
+            }
+
+            if (ctype.contains("event-stream")) {
+                StringBuilder full = new StringBuilder();
+                Sse.read(new java.io.InputStreamReader(c.getInputStream(), "UTF-8"), delta -> {
+                    full.append(delta);
+                    cb.onDelta(delta);
+                });
+                String text = full.toString();
+                if (text.trim().isEmpty()) {
+                    cb.onDone(null, "المزود رجّع stream خاوي. جرب بلا streaming من الإعدادات.", true);
+                } else {
+                    cb.onDone(text, null, true);
+                }
+                return;
+            }
+
+            String raw = readAll(c.getInputStream());
+            Reply r = parseReply(raw);
+            if (!r.ok) {
+                cb.onDone(null, r.error, false);
+            } else {
+                cb.onDelta(r.text);
+                cb.onDone(r.text, null, false);
+            }
+        } catch (Throwable t) {
+            cb.onDone(null, t.getClass().getSimpleName() + ": " + String.valueOf(t.getMessage()), false);
+        } finally {
+            if (active == c) active = null;
+            if (c != null) c.disconnect();
+        }
     }
 
     public static Reply chat(String baseUrl, String apiKey, String model, JSONArray messages,
@@ -57,6 +148,20 @@ public class Llm {
                 return r;
             }
 
+            return parseReply(raw);
+        } catch (Throwable t) {
+            r.error = t.getClass().getSimpleName() + ": " + String.valueOf(t.getMessage())
+                    + "\n\nتحقق من الرابط ومن الشبكة. الرابط خاصو يكون كامل، بحال https://example.com/v1/chat/completions";
+            return r;
+        } finally {
+            if (c != null) c.disconnect();
+        }
+    }
+
+    /** Parses a full (non-streamed) chat completion body. */
+    public static Reply parseReply(String raw) {
+        Reply r = new Reply();
+        try {
             JSONObject jo = new JSONObject(raw);
             if (jo.has("error") && !jo.isNull("error")) {
                 r.error = "الخدمة رجّعت خطأ:\n" + clip(String.valueOf(jo.get("error")), 700);
@@ -104,8 +209,6 @@ public class Llm {
             r.error = t.getClass().getSimpleName() + ": " + String.valueOf(t.getMessage())
                     + "\n\nتحقق من الرابط ومن الشبكة. الرابط خاصو يكون كامل، بحال https://example.com/v1/chat/completions";
             return r;
-        } finally {
-            if (c != null) c.disconnect();
         }
     }
 
@@ -125,8 +228,9 @@ public class Llm {
         }
         String low = msg.toLowerCase();
         if (low.contains("free limit") || low.contains("free_limit")) {
-            return "الموديل المجاني وصل للحد: جواب واحد كل 45 ثانية لكل شبكة.\n"
-                    + "تسنى شوية وعاود، ولا حط المفتاح ديالك من الإعدادات باش تخدم بلا حدود.";
+            return "الموديل المجاني وصل للحد ديالو.\n"
+                    + "• الحد: جواب واحد كل 45 ثانية، و100 جواب فالنهار لكل شبكة.\n"
+                    + "• تسنى شوية وعاود، ولا حط المفتاح ديالك من الإعدادات باش تخدم بلا حدود.";
         }
         if (code == 401 || low.contains("invalid api key") || low.contains("unauthorized")) {
             return "المفتاح ما تقبلش (401). تحقق من المفتاح ومن المزود." + detail(msg);
@@ -138,7 +242,10 @@ public class Llm {
             return "الرابط ولا الموديل ما تلقاش (404). تحقق من الرابط الكامل ومن اسم الموديل." + detail(msg);
         }
         if (code == 429) {
-            return "بزاف من الطلبات (429). تسنى شوية." + detail(msg);
+            return "الموديل المجاني ديال zen ما بقاش كايقبل الطلبات دابا (429).\n"
+                    + "هادشي ماشي خطأ فالتطبيق: الحد ديال zen توصل.\n\n"
+                    + "الحل اللي كايخدم: نصب opencode داخل اللينكس — مجاني، بلا مفتاح، وكايخدم محلي فالتيليفون. "
+                    + "دوس على «نصب opencode» فالأسفل، ومن بعد كل جواب كايجي من التيليفون بلا ما تسنى حد.";
         }
         if (code >= 500) {
             return "المزود عندو مشكل دابا (" + code + "). عاود من بعد." + detail(msg);

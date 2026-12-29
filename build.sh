@@ -6,8 +6,8 @@ SDK="${SDK:-/workspace/sdk}"
 BT="$SDK/android-14"                 # build-tools 34
 AJAR="$SDK/android-12/android.jar"   # platform 32
 JAVA_HOME="${JAVA_HOME:-/workspace/jdk-17.0.21.1+2}"
-VERSION_CODE="${VERSION_CODE:-2}"
-VERSION_NAME="${VERSION_NAME:-0.2.0}"
+VERSION_CODE="${VERSION_CODE:-5}"
+VERSION_NAME="${VERSION_NAME:-0.4.1}"
 KS="${KS:-/workspace/keys/medback.jks}"
 KS_PASS="${KS_PASS:-medback2026}"
 KS_ALIAS="${KS_ALIAS:-medback}"
@@ -27,7 +27,7 @@ echo "== aapt2 link"
   -R build/res.zip \
   -A app/assets \
   --java build/gen \
-  --min-sdk-version 24 --target-sdk-version 33 \
+  --min-sdk-version 24 --target-sdk-version 28 \
   --version-code "$VERSION_CODE" --version-name "$VERSION_NAME" \
   --auto-add-overlay
 

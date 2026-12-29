@@ -1,18 +1,24 @@
 package com.tahriyne.medback;
 
+import android.Manifest;
 import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.Context;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.graphics.Typeface;
-import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Build;
-import android.os.Environment;
-import android.provider.Settings;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.Settings;
+import android.text.Editable;
 import android.text.InputType;
+import android.text.TextWatcher;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
@@ -36,28 +42,26 @@ import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
-public class MainActivity extends Activity implements Env.Listener {
+public class MainActivity extends Activity implements Env.Listener, ChatView.Host {
 
-    static final int C_BG = 0xFF0E1116;
-    static final int C_CARD = 0xFF171C24;
-    static final int C_TEXT = 0xFFE8EDF5;
-    static final int C_DIM = 0xFF9AA6B8;
-    static final int C_ACC = 0xFF4C8DFF;
-    static final int C_USER = 0xFF1E3A5F;
-    static final int C_ERR = 0xFFFF6B6B;
-    static final int C_OK = 0xFF3DD68C;
-    static final int C_WARN = 0xFFFFB020;
+    static final int REQ_PICK = 101;
+    static final int REQ_MIC = 102;
 
     Prefs prefs;
     Env env;
+    Voice voice;
+    ChatView chat;
+
     final ArrayList<Protocol.Msg> msgs = new ArrayList<>();
     final Handler ui = new Handler(Looper.getMainLooper());
     final ExecutorService io = Executors.newSingleThreadExecutor();
 
-    LinearLayout chatBox;
     ScrollView chatScroll;
+    LinearLayout chatBox;
+    LinearLayout chipsRow;
+    android.widget.HorizontalScrollView chipsScroll;
     EditText input;
-    Button sendBtn;
+    Button sendBtn, micBtn, attachBtn;
     LinearLayout termBox;
     ScrollView termScroll;
     EditText termInput;
@@ -66,64 +70,84 @@ public class MainActivity extends Activity implements Env.Listener {
     View tabChat, tabTerm, tabSettings;
     TextView btnChat, btnTerm, btnSettings;
 
+    JSONArray pending = new JSONArray();
+    String pickKind = "file";
     boolean busy = false;
+    boolean cancelled = false;
     int tab = 0;
 
-    // what the shell is currently running for
     static final int RUN_NONE = 0;
     static final int RUN_CHAT = 1;
     static final int RUN_TERM = 2;
     int runningFor = RUN_NONE;
     final StringBuilder runningOut = new StringBuilder();
+
+    /** One-shot capture of a command that is not a card (used to talk to a local opencode). */
+    static class Capture {
+        final java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
+        final StringBuilder out = new StringBuilder();
+        volatile int code = -1;
+    }
+
+    volatile Capture capture;
     Protocol.Msg runningCard;
 
+    int streamIndex = -1;
+    long lastStreamPaint = 0;
+    boolean streamPaintQueued = false;
+
     final StringBuilder termLog = new StringBuilder();
+    boolean renderPending = false;
+    boolean probePending = false;
 
     @Override
     protected void onCreate(Bundle b) {
         super.onCreate(b);
         prefs = new Prefs(this);
         env = new Env(this);
+        voice = new Voice();
         getWindow().getDecorView().setLayoutDirection(View.LAYOUT_DIRECTION_RTL);
         buildUi();
-        if (!env.ready()) {
-            showSetup();
-        } else {
-            boot();
-        }
+        if (!env.ready()) showSetup();
+        else boot();
     }
 
     void boot() {
         loadChat();
         if (msgs.isEmpty()) seed();
-        rebuildChat();
+        chat = new ChatView(this, chatBox, chatScroll, msgs, env.rootfsDir(), this);
+        chat.rebuildAll();
         refreshStatus();
-        env.start(this);
+        if (env.start(this)) probe();
+    }
+
+    /** Proves the bundled Linux really runs, and turns a silent hang into a readable error. */
+    void probe() {
+        refreshStatus();
+        probePending = true;
+        try {
+            env.exec("echo \"[MedBack] $(uname -s) $(uname -m) · Debian $(cat /etc/debian_version 2>/dev/null) · bash $BASH_VERSION\"; id -u; pwd");
+        } catch (Throwable t) {
+            probePending = false;
+            return;
+        }
+        ui.postDelayed(() -> {
+            if (!probePending) return;
+            probePending = false;
+            addError("اللينكس تحل ولكن ما جاوبش على الاختبار ف 30 ثانية. دوز لتاب الطرفية ودوس «إيقاف» باش نعاود نشغلو.");
+            if (chat != null) chat.rebuildAll();
+        }, 30000);
     }
 
     @Override
     protected void onDestroy() {
         super.onDestroy();
         env.stop();
+        if (voice != null) voice.destroy();
     }
-
-    // ---------------------------------------------------------------- UI
 
     int dp(float v) {
-        return (int) (v * getResources().getDisplayMetrics().density + 0.5f);
-    }
-
-    GradientDrawable round(int color, float radiusDp) {
-        GradientDrawable g = new GradientDrawable();
-        g.setColor(color);
-        g.setCornerRadius(dp(radiusDp));
-        return g;
-    }
-
-    GradientDrawable round(int color, float radiusDp, int strokeColor, int strokeDp) {
-        GradientDrawable g = round(color, radiusDp);
-        g.setStroke(dp(strokeDp), strokeColor);
-        return g;
+        return Ui.dp(this, v);
     }
 
     TextView tv(String text, float size, int color) {
@@ -140,94 +164,142 @@ public class MainActivity extends Activity implements Env.Listener {
         b.setText(label);
         b.setTextSize(13);
         b.setTextColor(fg);
-        b.setBackground(round(bg, 12));
         b.setAllCaps(false);
+        b.setBackground(Ui.round(bg, 12, this));
+        b.setMinHeight(0);
+        b.setMinimumHeight(0);
         return b;
     }
 
     void buildUi() {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(C_BG);
+        root.setBackgroundColor(Ui.BG);
 
         LinearLayout header = new LinearLayout(this);
-        header.setOrientation(LinearLayout.VERTICAL);
-        header.setPadding(dp(14), dp(10), dp(14), dp(8));
-        TextView title = tv("MedBack", 20, C_TEXT);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        header.setBackgroundColor(Ui.SURFACE);
+        header.setPadding(dp(14), dp(10), dp(14), dp(10));
+
+        TextView mark = tv("M", 15, Color.WHITE);
+        mark.setTypeface(Typeface.DEFAULT_BOLD);
+        mark.setGravity(Gravity.CENTER);
+        mark.setBackground(Ui.round(Ui.ACCENT, 11, this));
+        LinearLayout.LayoutParams mlp = new LinearLayout.LayoutParams(dp(34), dp(34));
+        mlp.setMargins(0, 0, dp(10), 0);
+        header.addView(mark, mlp);
+
+        LinearLayout titles = new LinearLayout(this);
+        titles.setOrientation(LinearLayout.VERTICAL);
+        TextView title = tv("MedBack", 17, Ui.TEXT);
         title.setTypeface(Typeface.DEFAULT_BOLD);
-        statusLine = tv("", 11, C_DIM);
-        header.addView(title);
-        header.addView(statusLine);
+        statusLine = tv("", 10.5f, Ui.DIM);
+        titles.addView(title);
+        titles.addView(statusLine);
+        header.addView(titles, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
         root.addView(header, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
 
         content = new FrameLayout(this);
         root.addView(content, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
-        // chat
+        // ---- chat
         LinearLayout chatWrap = new LinearLayout(this);
         chatWrap.setOrientation(LinearLayout.VERTICAL);
         chatScroll = new ScrollView(this);
+        chatScroll.setClipToPadding(false);
         chatBox = new LinearLayout(this);
         chatBox.setOrientation(LinearLayout.VERTICAL);
-        chatBox.setPadding(dp(10), dp(6), dp(10), dp(6));
+        chatBox.setPadding(dp(10), dp(8), dp(10), dp(10));
         chatScroll.addView(chatBox);
         chatWrap.addView(chatScroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
-        LinearLayout inputRow = new LinearLayout(this);
-        inputRow.setOrientation(LinearLayout.HORIZONTAL);
-        inputRow.setPadding(dp(8), dp(6), dp(8), dp(8));
+        chipsRow = new LinearLayout(this);
+        chipsRow.setOrientation(LinearLayout.HORIZONTAL);
+        chipsRow.setPadding(dp(8), dp(4), dp(8), 0);
+        chipsScroll = new android.widget.HorizontalScrollView(this);
+        chipsScroll.setHorizontalScrollBarEnabled(false);
+        chipsScroll.addView(chipsRow);
+        chipsScroll.setVisibility(View.GONE);
+        chatWrap.addView(chipsScroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout composer = new LinearLayout(this);
+        composer.setOrientation(LinearLayout.HORIZONTAL);
+        composer.setGravity(Gravity.BOTTOM);
+        composer.setBackgroundColor(Ui.SURFACE);
+        composer.setPadding(dp(8), dp(8), dp(8), dp(8));
+
+        attachBtn = iconButton("＋");
+        attachBtn.setOnClickListener(v -> attachMenu());
+        composer.addView(attachBtn);
+
+        micBtn = iconButton("🎤");
+        micBtn.setOnClickListener(v -> onMicTap());
+        micBtn.setOnLongClickListener(v -> {
+            onRecordToggle();
+            return true;
+        });
+        composer.addView(micBtn);
+
         input = new EditText(this);
-        input.setHint("كتب هنا…");
-        input.setTextColor(C_TEXT);
-        input.setHintTextColor(C_DIM);
+        input.setHint("كتب رسالة…");
+        input.setTextColor(Ui.TEXT);
+        input.setHintTextColor(Ui.DIM);
         input.setTextSize(15);
-        input.setBackground(round(C_CARD, 12));
-        input.setPadding(dp(12), dp(8), dp(12), dp(8));
-        input.setMaxLines(5);
-        input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE);
-        inputRow.addView(input, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        sendBtn = button("صيفط", C_ACC, Color.WHITE);
-        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT);
-        slp.setMargins(dp(6), 0, 0, 0);
-        inputRow.addView(sendBtn, slp);
-        chatWrap.addView(inputRow);
+        input.setBackground(Ui.round(Ui.SURFACE_2, 18, this));
+        input.setPadding(dp(14), dp(10), dp(14), dp(10));
+        input.setMaxLines(6);
+        input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE
+                | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
+        LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        ilp.setMargins(dp(6), 0, dp(6), 0);
+        composer.addView(input, ilp);
+
+        sendBtn = iconButton("➤");
+        sendBtn.setTextColor(Color.WHITE);
+        sendBtn.setBackground(Ui.round(Ui.ACCENT, 20, this));
+        sendBtn.setOnClickListener(v -> onSend());
+        composer.addView(sendBtn);
+
+        chatWrap.addView(composer, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
         content.addView(chatWrap, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT));
         tabChat = chatWrap;
 
-        // terminal
+        // ---- terminal
         LinearLayout termWrap = new LinearLayout(this);
         termWrap.setOrientation(LinearLayout.VERTICAL);
         termScroll = new ScrollView(this);
         termBox = new LinearLayout(this);
         termBox.setOrientation(LinearLayout.VERTICAL);
-        termBox.setPadding(dp(10), dp(6), dp(10), dp(6));
+        termBox.setPadding(dp(10), dp(8), dp(10), dp(8));
         termScroll.addView(termBox);
         termWrap.addView(termScroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
         LinearLayout termRow = new LinearLayout(this);
         termRow.setOrientation(LinearLayout.HORIZONTAL);
-        termRow.setPadding(dp(8), dp(6), dp(8), dp(8));
+        termRow.setBackgroundColor(Ui.SURFACE);
+        termRow.setPadding(dp(8), dp(8), dp(8), dp(8));
         termInput = new EditText(this);
         termInput.setHint("أمر… (bash داخل التطبيق)");
-        termInput.setTextColor(C_TEXT);
-        termInput.setHintTextColor(C_DIM);
+        termInput.setTextColor(Ui.TEXT);
+        termInput.setHintTextColor(Ui.DIM);
         termInput.setTextSize(14);
         termInput.setTypeface(Typeface.MONOSPACE);
-        termInput.setBackground(round(C_CARD, 12));
+        termInput.setBackground(Ui.round(Ui.SURFACE_2, 14, this));
         termInput.setPadding(dp(12), dp(8), dp(12), dp(8));
         termInput.setMaxLines(4);
         termRow.addView(termInput, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        Button runBtn = button("شغّل", C_ACC, Color.WHITE);
-        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT);
+        Button runBtn = button("شغّل", Ui.ACCENT, Color.WHITE);
+        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(40));
         rlp.setMargins(dp(6), 0, 0, 0);
         termRow.addView(runBtn, rlp);
-        Button stopBtn = button("إيقاف", C_CARD, C_ERR);
-        LinearLayout.LayoutParams stlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT);
+        Button stopBtn = button("إيقاف", Ui.SURFACE_2, Ui.ERR);
+        LinearLayout.LayoutParams stlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(40));
         stlp.setMargins(dp(6), 0, 0, 0);
         termRow.addView(stopBtn, stlp);
         termWrap.addView(termRow);
@@ -235,24 +307,25 @@ public class MainActivity extends Activity implements Env.Listener {
                 ViewGroup.LayoutParams.MATCH_PARENT));
         tabTerm = termWrap;
 
-        // settings
+        // ---- settings
         ScrollView setScroll = new ScrollView(this);
         LinearLayout setBox = new LinearLayout(this);
         setBox.setOrientation(LinearLayout.VERTICAL);
-        setBox.setPadding(dp(14), dp(10), dp(14), dp(24));
+        setBox.setPadding(dp(14), dp(10), dp(14), dp(28));
         buildSettings(setBox);
         setScroll.addView(setBox);
         content.addView(setScroll, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT));
         tabSettings = setScroll;
 
+        // ---- bottom bar
         LinearLayout bar = new LinearLayout(this);
         bar.setOrientation(LinearLayout.HORIZONTAL);
-        bar.setBackgroundColor(0xFF11161D);
+        bar.setBackgroundColor(0xFF0E131A);
         bar.setPadding(dp(6), dp(6), dp(6), dp(6));
-        btnChat = tabButton("💬 المحادثة");
-        btnTerm = tabButton("⌨️ الطرفية");
-        btnSettings = tabButton("⚙️ الإعدادات");
+        btnChat = tabButton("المحادثة");
+        btnTerm = tabButton("الطرفية");
+        btnSettings = tabButton("الإعدادات");
         bar.addView(btnChat, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         bar.addView(btnTerm, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         bar.addView(btnSettings, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
@@ -262,11 +335,10 @@ public class MainActivity extends Activity implements Env.Listener {
         setContentView(root);
         showTab(0);
 
-        sendBtn.setOnClickListener(v -> onSend());
         runBtn.setOnClickListener(v -> onTerminalRun());
         stopBtn.setOnClickListener(v -> {
             env.stop();
-            appendTerm("\n[توقفت. كتب أي حاجة وأنا كنعاود نشغل الطرفية.]\n\n");
+            appendTerm("\n[توقفت. كتب أي حاجة ونعاود نشغل الطرفية.]\n\n");
             env.start(this);
         });
         btnChat.setOnClickListener(v -> showTab(0));
@@ -274,10 +346,28 @@ public class MainActivity extends Activity implements Env.Listener {
         btnSettings.setOnClickListener(v -> showTab(2));
     }
 
+    Button iconButton(String label) {
+        Button b = new Button(this);
+        b.setText(label);
+        b.setTextSize(16);
+        b.setTextColor(Ui.TEXT);
+        b.setAllCaps(false);
+        b.setBackground(Ui.round(Ui.SURFACE_2, 20, this));
+        b.setPadding(0, 0, 0, 0);
+        b.setMinWidth(0);
+        b.setMinimumWidth(0);
+        b.setMinHeight(0);
+        b.setMinimumHeight(0);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(42), dp(42));
+        lp.setMargins(dp(2), 0, dp(2), 0);
+        b.setLayoutParams(lp);
+        return b;
+    }
+
     TextView tabButton(String label) {
-        TextView t = tv(label, 13, C_DIM);
+        TextView t = tv(label, 12.5f, Ui.DIM);
         t.setGravity(Gravity.CENTER);
-        t.setPadding(0, dp(8), 0, dp(8));
+        t.setPadding(0, dp(9), 0, dp(9));
         return t;
     }
 
@@ -286,15 +376,19 @@ public class MainActivity extends Activity implements Env.Listener {
         tabChat.setVisibility(i == 0 ? View.VISIBLE : View.GONE);
         tabTerm.setVisibility(i == 1 ? View.VISIBLE : View.GONE);
         tabSettings.setVisibility(i == 2 ? View.VISIBLE : View.GONE);
-        btnChat.setTextColor(i == 0 ? C_TEXT : C_DIM);
-        btnTerm.setTextColor(i == 1 ? C_TEXT : C_DIM);
-        btnSettings.setTextColor(i == 2 ? C_TEXT : C_DIM);
+        btnChat.setTextColor(i == 0 ? Ui.TEXT : Ui.DIM);
+        btnTerm.setTextColor(i == 1 ? Ui.TEXT : Ui.DIM);
+        btnSettings.setTextColor(i == 2 ? Ui.TEXT : Ui.DIM);
+        btnChat.setTypeface(i == 0 ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+        btnTerm.setTypeface(i == 1 ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+        btnSettings.setTypeface(i == 2 ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
     }
 
     void refreshStatus() {
-        String t = "الموديل: " + prefs.model();
-        t += env.alive() ? "  •  لينكس: خدام" : "  •  لينكس: واقف";
-        if (!prefs.hasApiKey()) t += "  •  بلا مفتاح (موديل مجاني)";
+        String t = prefs.model();
+        t += env.alive() ? " · لينكس خدام" : " · لينكس واقف";
+        t += prefs.hasApiKey() ? " · مفتاحك" : " · موديل مجاني";
+        if (prefs.vision()) t += " · كايشوف التصاوير";
         statusLine.setText(t);
     }
 
@@ -304,38 +398,37 @@ public class MainActivity extends Activity implements Env.Listener {
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
         box.setGravity(Gravity.CENTER);
-        box.setPadding(dp(22), dp(22), dp(22), dp(22));
-        box.setBackgroundColor(C_BG);
+        box.setPadding(dp(24), dp(24), dp(24), dp(24));
+        box.setBackgroundColor(Ui.BG);
 
-        TextView title = tv("كانجهزو لينكس ديالك", 20, C_TEXT);
+        TextView title = tv("كانجهزو لينكس ديالك", 21, Ui.TEXT);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         title.setGravity(Gravity.CENTER);
         box.addView(title);
 
         TextView info = tv(
-                "هادي مرة وحدة. التطبيق فيه لينكس صغير (Debian) مدموج فيه، وغادي يتفك فالتخزين الداخلي ديال التطبيق.\n\n"
-                        + "الحجم بعد التفكيك: حوالي 85 ميغا. الوقت: من 20 لـ60 ثانية على تيليفون عادي.\n\n"
-                        + "ما كايتطلبش روت، وما كايتطلبش حتى تطبيق آخر. خاصك غير تسنى.",
-                13, C_DIM);
+                "هادي مرة وحدة. التطبيق فيه Debian صغير مدموج فيه، وغادي يتفك فالتخزين الداخلي ديال التطبيق.\n\n"
+                        + "الحجم بعد التفكيك: حوالي 80 ميغا. الوقت: من 20 لـ60 ثانية.\n\n"
+                        + "ما كايتطلبش روت، وما كايتطلبش حتى تطبيق آخر.",
+                13, Ui.DIM);
         info.setGravity(Gravity.CENTER);
-        info.setPadding(0, dp(12), 0, dp(16));
+        info.setPadding(0, dp(14), 0, dp(18));
         box.addView(info);
 
         final ProgressBar bar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         bar.setMax(100);
-        bar.setProgress(0);
-        box.addView(bar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(10)));
+        box.addView(bar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(8)));
 
-        final TextView status = tv("كانبدا…", 12, C_ACC);
+        final TextView status = tv("كانبدا…", 12, Ui.ACCENT);
         status.setGravity(Gravity.CENTER);
         status.setPadding(0, dp(12), 0, 0);
         box.addView(status);
 
-        final Button retry = button("عاود المحاولة", C_ACC, Color.WHITE);
+        final Button retry = button("عاود المحاولة", Ui.ACCENT, Color.WHITE);
         retry.setVisibility(View.GONE);
         LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
-        rlp.setMargins(0, dp(16), 0, 0);
+        rlp.setMargins(0, dp(18), 0, 0);
         rlp.gravity = Gravity.CENTER;
         box.addView(retry, rlp);
 
@@ -345,6 +438,7 @@ public class MainActivity extends Activity implements Env.Listener {
         retry.setOnClickListener(v -> {
             retry.setVisibility(View.GONE);
             bar.setProgress(0);
+            status.setTextColor(Ui.ACCENT);
             status.setText("كانبدا…");
             startUnpack(bar, status, retry);
         });
@@ -352,43 +446,41 @@ public class MainActivity extends Activity implements Env.Listener {
     }
 
     void startUnpack(final ProgressBar bar, final TextView status, final Button retry) {
-        io.execute(() -> {
-            env.unpack(new Env.Progress() {
-                long lastUi = 0;
+        io.execute(() -> env.unpack(new Env.Progress() {
+            long lastUi = 0;
 
-                @Override
-                public void onProgress(int pct, int files, String current) {
-                    long now = System.currentTimeMillis();
-                    if (now - lastUi < 120) return;
-                    lastUi = now;
-                    ui.post(() -> {
-                        bar.setProgress(pct);
-                        status.setText(pct + "%  •  " + files + " ملف");
-                    });
-                }
+            @Override
+            public void onProgress(int pct, int files, String current) {
+                long now = System.currentTimeMillis();
+                if (now - lastUi < 120) return;
+                lastUi = now;
+                ui.post(() -> {
+                    bar.setProgress(pct);
+                    status.setText(pct + "%  ·  " + files + " ملف");
+                });
+            }
 
-                @Override
-                public void onDone(boolean ok, String error, int files, int failures) {
-                    ui.post(() -> {
-                        if (!ok) {
-                            bar.setProgress(0);
-                            status.setTextColor(C_ERR);
-                            status.setText("فشل التفكيك: " + error);
-                            retry.setVisibility(View.VISIBLE);
-                            return;
-                        }
-                        bar.setProgress(100);
-                        status.setTextColor(C_OK);
-                        status.setText("واجد. " + files + " ملف" + (failures > 0 ? " (" + failures + " تحذير)" : ""));
-                        ui.postDelayed(() -> {
-                            content.removeViewAt(content.getChildCount() - 1);
-                            boot();
-                            showTab(0);
-                        }, 600);
-                    });
-                }
-            });
-        });
+            @Override
+            public void onDone(boolean ok, String error, int files, int failures) {
+                ui.post(() -> {
+                    if (!ok) {
+                        bar.setProgress(0);
+                        status.setTextColor(Ui.ERR);
+                        status.setText("فشل التفكيك: " + error);
+                        retry.setVisibility(View.VISIBLE);
+                        return;
+                    }
+                    bar.setProgress(100);
+                    status.setTextColor(Ui.OK);
+                    status.setText("واجد · " + files + " ملف" + (failures > 0 ? " (" + failures + " تحذير)" : ""));
+                    ui.postDelayed(() -> {
+                        if (content.getChildCount() > 3) content.removeViewAt(content.getChildCount() - 1);
+                        boot();
+                        showTab(0);
+                    }, 500);
+                });
+            }
+        }));
     }
 
     // ---------------------------------------------------------------- settings
@@ -396,7 +488,7 @@ public class MainActivity extends Activity implements Env.Listener {
     EditText fBase, fModel, fKey, fSystem, fMax, fTimeout;
 
     void buildSettings(LinearLayout box) {
-        box.addView(sectionTitle("الاتصال بالموديل"));
+        box.addView(sectionTitle("الموديل"));
         box.addView(label("الرابط الكامل (OpenAI-compatible)"));
         fBase = field(prefs.baseUrl(), InputType.TYPE_TEXT_VARIATION_URI);
         box.addView(fBase);
@@ -412,29 +504,80 @@ public class MainActivity extends Activity implements Env.Listener {
         box.addView(label("اسم الموديل"));
         fModel = field(prefs.model(), InputType.TYPE_CLASS_TEXT);
         box.addView(fModel);
-        box.addView(label("المفتاح (خليه خاوي باش تخدم بالموديل المجاني)"));
+        box.addView(label("المفتاح (خليه خاوي للموديل المجاني)"));
         fKey = field("", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
         fKey.setHint(prefs.hasApiKey() ? "مفتاح محفوظ — كتب واحد جديد باش تبدلو" : "sk-…");
         box.addView(fKey);
-        box.addView(label("أقصى عدد توكنز"));
+
+        LinearLayout nums = new LinearLayout(this);
+        nums.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout c1 = new LinearLayout(this);
+        c1.setOrientation(LinearLayout.VERTICAL);
+        c1.addView(label("أقصى توكنز"));
         fMax = field(String.valueOf(prefs.maxTokens()), InputType.TYPE_CLASS_NUMBER);
-        box.addView(fMax);
-        box.addView(label("مدة الانتظار (ثانية)"));
+        c1.addView(fMax);
+        LinearLayout c2 = new LinearLayout(this);
+        c2.setOrientation(LinearLayout.VERTICAL);
+        c2.addView(label("مدة الانتظار (ثانية)"));
         fTimeout = field(String.valueOf(prefs.timeoutSec()), InputType.TYPE_CLASS_NUMBER);
-        box.addView(fTimeout);
+        c2.addView(fTimeout);
+        LinearLayout.LayoutParams half = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        half.setMargins(0, 0, dp(8), 0);
+        nums.addView(c1, half);
+        nums.addView(c2, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        box.addView(nums);
+
+        Button visionBtn = button(prefs.vision() ? "التصاوير: الموديل كايشوفها ✓" : "التصاوير: الموديل ما كايشوفهاش",
+                prefs.vision() ? Ui.ACCENT_DIM : Ui.SURFACE_2, Ui.TEXT);
+        visionBtn.setOnClickListener(v -> {
+            prefs.setVision(!prefs.vision());
+            visionBtn.setText(prefs.vision() ? "التصاوير: الموديل كايشوفها ✓" : "التصاوير: الموديل ما كايشوفهاش");
+            visionBtn.setBackground(Ui.round(prefs.vision() ? Ui.ACCENT_DIM : Ui.SURFACE_2, 12, this));
+            refreshStatus();
+        });
+        box.addView(visionBtn);
+        box.addView(tv("فعّلها غير إلا كان الموديل ديالك كايقبل التصاوير (GPT-4o، Gemini، Claude…). "
+                + "الموديلات النصية ما كاتقبلهاش، والتطبيق غادي يقول ليك إلا رجّع خطأ.", 11, Ui.DIM));
+
+        Button streamBtn = button(prefs.stream() ? "الجواب كايوصل حرف بحرف ✓" : "الجواب كايوصل مرة وحدة",
+                prefs.stream() ? Ui.ACCENT_DIM : Ui.SURFACE_2, Ui.TEXT);
+        streamBtn.setOnClickListener(v -> {
+            prefs.setStream(!prefs.stream());
+            streamBtn.setText(prefs.stream() ? "الجواب كايوصل حرف بحرف ✓" : "الجواب كايوصل مرة وحدة");
+            streamBtn.setBackground(Ui.round(prefs.stream() ? Ui.ACCENT_DIM : Ui.SURFACE_2, 12, this));
+        });
+        box.addView(streamBtn);
 
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
-        Button save = button("حفظ", C_ACC, Color.WHITE);
+        Button save = button("حفظ", Ui.ACCENT, Color.WHITE);
         row.addView(save);
-        Button test = button("جرّب الاتصال", C_CARD, C_TEXT);
+        Button test = button("جرّب الاتصال", Ui.SURFACE_2, Ui.TEXT);
         LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
         tlp.setMargins(dp(8), 0, 0, 0);
         row.addView(test, tlp);
         box.addView(row);
 
-        box.addView(sectionTitle("نموذج التعليمات (System prompt)"));
+        box.addView(sectionTitle("مساعد محلي (opencode)"));
+        box.addView(label("مجاني وبلا مفتاح، كايدور داخل اللينكس ديال التطبيق. منين كايكون منصب، كل جواب كايجي منو بدل zen."));
+        Button ocBtn = button("نصب opencode (مرة وحدة، ~130 ميغا)", Ui.ACCENT, Color.WHITE);
+        ocBtn.setOnClickListener(v -> {
+            offerOpencode();
+            showTab(0);
+        });
+        box.addView(ocBtn);
+        Button ocCheck = button("واش منصب؟", Ui.SURFACE_2, Ui.TEXT);
+        ocCheck.setOnClickListener(v -> {
+            ocInstalled = null;
+            io.execute(() -> {
+                final boolean ok = localReady();
+                ui.post(() -> toast(ok ? "opencode منصب وخدام" : "opencode مازال ما منصبش"));
+            });
+        });
+        box.addView(ocCheck);
+
+        box.addView(sectionTitle("التعليمات (System prompt)"));
         fSystem = field(prefs.systemPrompt(), InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE);
         fSystem.setMinLines(6);
         fSystem.setTextSize(12);
@@ -442,42 +585,44 @@ public class MainActivity extends Activity implements Env.Listener {
 
         box.addView(sectionTitle("اللينكس اللي داخل التطبيق"));
         box.addView(tv(
-                "هاد لينكس معزول داخل التطبيق: Debian arm64 كايدور بـ proot. ماشي روت حقيقي، وماشي نظام كامل.\n\n"
-                        + "• كايخدم: bash، apt، python، git، ffmpeg، وأي حاجة عادية.\n"
-                        + "• ما كايخدمش: systemd والخدمات النظامية، تحميل kernel modules، وأي حاجة كاتحتاج روت حقيقي أو أجهزة.\n"
-                        + "• المجلد /sdcard داخل اللينكس: بلا أي إذن كايبان مجلد خاص بالتطبيق "
-                        + "(Android/data/com.tahriyne.medback/files/shared). إلا عطيتي صلاحية الملفات، كايولي التخزين الحقيقي ديال التيليفون.\n"
-                        + "• كولشي كايبقى فالتخزين الداخلي ديال التطبيق. إلا مسحت التطبيق، كايمشي معاه.",
-                12, C_DIM));
+                "Debian arm64 كايدور بـ proot داخل التطبيق. ماشي روت حقيقي وماشي نظام كامل.\n\n"
+                        + "• كايخدم: bash، apt، python، git، ffmpeg، وأي أداة عادية.\n"
+                        + "• ما كايخدمش: systemd والخدمات النظامية، kernel modules، وأي حاجة كاتحتاج روت حقيقي.\n"
+                        + "• المرفقات كايتحطو ف /root/files، و /sdcard كايشير لمجلد الملفات ديالك.\n"
+                        + "• كولشي فالتخزين الداخلي ديال التطبيق. إلا مسحتي التطبيق، كايمشي معاه.",
+                12, Ui.DIM));
+
+        LinearLayout tools = new LinearLayout(this);
+        tools.setOrientation(LinearLayout.HORIZONTAL);
+        Button essentials = button("نصّب git/python/ffmpeg", Ui.SURFACE_2, Ui.OK);
+        essentials.setOnClickListener(v -> offerEssentials());
+        tools.addView(essentials);
+        Button check = button("فحص البيئة", Ui.SURFACE_2, Ui.ACCENT);
+        LinearLayout.LayoutParams klp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        klp.setMargins(dp(8), 0, 0, 0);
+        tools.addView(check, klp);
+        check.setOnClickListener(v -> offerCheck());
+        Button files = button("صلاحية الملفات", Ui.SURFACE_2, Ui.TEXT);
+        LinearLayout.LayoutParams flp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        flp.setMargins(dp(8), 0, 0, 0);
+        tools.addView(files, flp);
+        files.setOnClickListener(v -> askFiles());
+        box.addView(tools);
 
         LinearLayout erow = new LinearLayout(this);
         erow.setOrientation(LinearLayout.HORIZONTAL);
-        Button restart = button("إعادة تشغيل الطرفية", C_CARD, C_TEXT);
+        Button restart = button("إعادة تشغيل الطرفية", Ui.SURFACE_2, Ui.TEXT);
         erow.addView(restart);
-        Button reinstall = button("إعادة تنصيب البيئة", C_CARD, C_WARN);
+        Button reinstall = button("إعادة تنصيب البيئة", Ui.SURFACE_2, Ui.WARN);
         LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
         ilp.setMargins(dp(8), 0, 0, 0);
         erow.addView(reinstall, ilp);
         box.addView(erow);
 
-        LinearLayout frow = new LinearLayout(this);
-        frow.setOrientation(LinearLayout.HORIZONTAL);
-        Button files = button("صلاحية الملفات (اختياري)", C_CARD, C_TEXT);
-        frow.addView(files);
-        Button where = button("وين /sdcard؟", C_CARD, C_DIM);
-        LinearLayout.LayoutParams wlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT);
-        wlp.setMargins(dp(8), 0, 0, 0);
-        frow.addView(where, wlp);
-        box.addView(frow);
-
-        files.setOnClickListener(v -> askFiles());
-        where.setOnClickListener(v -> toast(env.realStorage()
-                ? "/sdcard = التخزين الحقيقي ديال التيليفون"
-                : "/sdcard = مجلد خاص بالتطبيق (بلا صلاحية)"));
-
-        box.addView(tv("\nMedBack 0.2.0 — لينكس مدموج، وكل أمر كايتعرض عليك قبل التنفيذ.", 11, C_DIM));
+        box.addView(tv("\nMedBack 0.3.0", 11, Ui.DIM));
 
         save.setOnClickListener(v -> {
             int max = parseInt(fMax.getText().toString(), 1200);
@@ -517,45 +662,46 @@ public class MainActivity extends Activity implements Env.Listener {
             toast("كانعاود نشغل الطرفية");
         });
 
-        reinstall.setOnClickListener(v -> {
-            toast("غادي نمسح البيئة ونعاود نفكها");
-            env.wipe();
-            showSetup();
-        });
+        reinstall.setOnClickListener(v -> new AlertDialog.Builder(this)
+                .setTitle("إعادة تنصيب البيئة")
+                .setMessage("غادي نمسح اللينكس وكل الملفات اللي فيه، ونعاود نفكو. متأكد؟")
+                .setPositiveButton("نعم", (d, w) -> {
+                    env.wipe();
+                    showSetup();
+                })
+                .setNegativeButton("لا", null)
+                .show());
     }
 
-    void askFiles() {
-        if (Build.VERSION.SDK_INT >= 30) {
-            try {
-                Intent i = new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
-                        Uri.parse("package:" + getPackageName()));
-                startActivity(i);
-                toast("عطي الصلاحية، من بعد دوس «إعادة تشغيل الطرفية».");
-                return;
-            } catch (Throwable ignored) {
-            }
-            try {
-                startActivity(new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION));
-                return;
-            } catch (Throwable ignored) {
-            }
-            toast("ما قدرتش نفتح إعدادات الصلاحية");
-        } else {
-            requestPermissions(new String[]{
-                    android.Manifest.permission.READ_EXTERNAL_STORAGE,
-                    android.Manifest.permission.WRITE_EXTERNAL_STORAGE}, 9);
-        }
+    void offerCheck() {
+        Protocol.Msg m = new Protocol.Msg("assistant", "");
+        m.kind = Protocol.KIND_CMD;
+        m.command = "echo \"bash: $BASH_VERSION\"; uname -srm; apt --version 2>/dev/null | head -1; "
+                + "for t in python3 git ffmpeg curl nano; do printf \"%s: \" $t; "
+                + "command -v $t >/dev/null 2>&1 && ($t --version 2>&1 | head -1) || echo \"غير مثبت\"; done; "
+                + "echo \"uid: $(id -u)\"; df -h / | tail -1";
+        m.status = "pending";
+        m.ts = System.currentTimeMillis();
+        msgs.add(m);
+        if (chat != null) chat.add(msgs.size() - 1);
+        showTab(0);
+        toast("دوس «تشغيل» باش نشوف واش كولشي خدام.");
     }
 
-    @Override
-    public void onRequestPermissionsResult(int code, String[] perms, int[] res) {
-        super.onRequestPermissionsResult(code, perms, res);
-        boolean ok = res.length > 0 && res[0] == 0;
-        toast(ok ? "تعطات الصلاحية. دوس «إعادة تشغيل الطرفية»." : "الصلاحية ما تعطاتش.");
+    void offerEssentials() {
+        Protocol.Msg m = new Protocol.Msg("assistant", "");
+        m.kind = Protocol.KIND_CMD;
+        m.command = "apt update && apt install -y git python3 ffmpeg curl nano file";
+        m.status = "pending";
+        m.ts = System.currentTimeMillis();
+        msgs.add(m);
+        if (chat != null) chat.add(msgs.size() - 1);
+        showTab(0);
+        toast("دوس «تشغيل» باش يتنصب.");
     }
 
     Button presetChip(String label, final String url, final EditText target) {
-        Button b = button(label, C_CARD, C_TEXT);
+        Button b = button(label, Ui.SURFACE_2, Ui.TEXT);
         b.setTextSize(11);
         b.setOnClickListener(v -> {
             target.setText(url);
@@ -565,14 +711,14 @@ public class MainActivity extends Activity implements Env.Listener {
     }
 
     TextView sectionTitle(String s) {
-        TextView t = tv(s, 14, C_ACC);
+        TextView t = tv(s, 13.5f, Ui.ACCENT);
         t.setTypeface(Typeface.DEFAULT_BOLD);
-        t.setPadding(0, dp(18), 0, dp(4));
+        t.setPadding(0, dp(20), 0, dp(4));
         return t;
     }
 
     TextView label(String s) {
-        TextView t = tv(s, 12, C_DIM);
+        TextView t = tv(s, 11.5f, Ui.DIM);
         t.setPadding(0, dp(8), 0, dp(2));
         return t;
     }
@@ -580,10 +726,10 @@ public class MainActivity extends Activity implements Env.Listener {
     EditText field(String value, int inputType) {
         EditText e = new EditText(this);
         e.setText(value);
-        e.setTextColor(C_TEXT);
+        e.setTextColor(Ui.TEXT);
         e.setTextSize(14);
         e.setInputType(inputType);
-        e.setBackground(round(C_CARD, 10));
+        e.setBackground(Ui.round(Ui.SURFACE_2, 10, this));
         e.setPadding(dp(10), dp(8), dp(10), dp(8));
         return e;
     }
@@ -600,260 +746,320 @@ public class MainActivity extends Activity implements Env.Listener {
         Toast.makeText(this, s, Toast.LENGTH_LONG).show();
     }
 
-    // ---------------------------------------------------------------- chat render
-
-    void rebuildChat() {
-        if (chatBox == null) return;
-        chatBox.removeAllViews();
-        for (int i = 0; i < msgs.size(); i++) chatBox.addView(renderMsg(i));
-        chatScroll.post(() -> chatScroll.fullScroll(View.FOCUS_DOWN));
-        saveChat();
+    void askFiles() {
+        requestPermissions(new String[]{Manifest.permission.READ_EXTERNAL_STORAGE,
+                Manifest.permission.WRITE_EXTERNAL_STORAGE}, 9);
     }
 
-    View renderMsg(final int index) {
-        Protocol.Msg m = msgs.get(index);
-        if (Protocol.KIND_CMD.equals(m.kind)) return cmdCard(index, m);
-        if (Protocol.KIND_RESULT.equals(m.kind)) return resultCard(m);
-        if (Protocol.KIND_ERROR.equals(m.kind)) {
-            TextView t = tv(m.text, 13, C_ERR);
-            t.setBackground(round(0xFF241416, 12, 0xFF4A2026, 1));
-            t.setPadding(dp(12), dp(10), dp(12), dp(10));
-            return wrap(t, false);
-        }
-        boolean user = "user".equals(m.role);
-        TextView t = tv(m.text, 15, C_TEXT);
-        t.setTextIsSelectable(true);
-        t.setBackground(round(user ? C_USER : C_CARD, 14));
-        t.setPadding(dp(12), dp(10), dp(12), dp(10));
-        return wrap(t, user);
-    }
-
-    View wrap(View v, boolean end) {
-        LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(end ? Gravity.END : Gravity.START);
-        row.setPadding(0, dp(3), 0, dp(3));
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.width = (int) (getResources().getDisplayMetrics().widthPixels * 0.86);
-        row.addView(v, lp);
-        return row;
-    }
-
-    View cmdCard(final int index, Protocol.Msg m) {
-        LinearLayout card = new LinearLayout(this);
-        card.setOrientation(LinearLayout.VERTICAL);
-        card.setBackground(round(C_CARD, 12, 0xFF2A3442, 1));
-        card.setPadding(dp(12), dp(10), dp(12), dp(10));
-
-        TextView head = tv("أمر مقترح", 12, C_WARN);
-        head.setTypeface(Typeface.DEFAULT_BOLD);
-        card.addView(head);
-
-        TextView code = tv(m.command, 13, C_TEXT);
-        code.setTypeface(Typeface.MONOSPACE);
-        code.setTextIsSelectable(true);
-        code.setPadding(0, dp(6), 0, dp(6));
-        card.addView(code);
-
-        if ("pending".equals(m.status)) {
-            LinearLayout row = new LinearLayout(this);
-            row.setOrientation(LinearLayout.HORIZONTAL);
-            Button run = smallButton("تشغيل", C_OK, Color.BLACK);
-            Button edit = smallButton("تعديل", C_CARD, C_TEXT);
-            Button no = smallButton("رفض", C_CARD, C_ERR);
-            row.addView(run);
-            row.addView(edit);
-            row.addView(no);
-            card.addView(row);
-
-            run.setOnClickListener(v -> approve(index));
-            edit.setOnClickListener(v -> startEdit(index, card, code));
-            no.setOnClickListener(v -> {
-                m.status = "rejected";
-                Protocol.Msg res = new Protocol.Msg("user", "");
-                res.kind = Protocol.KIND_RESULT;
-                res.output = "(المستخدم رفض تنفيذ هاد الأمر)";
-                res.exitCode = -1;
-                msgs.add(res);
-                rebuildChat();
-                if (!hasPendingCmd()) callModel();
-            });
-        } else if ("running".equals(m.status)) {
-            card.addView(tv("كايتنفذ…", 12, C_ACC));
-        } else if ("rejected".equals(m.status)) {
-            card.addView(tv("مرفوض — ما تنفذش.", 12, C_DIM));
-        } else if ("done".equals(m.status)) {
-            card.addView(tv("تنفذ ✓", 12, C_OK));
-        } else {
-            card.addView(tv("ما قدرتش نشغلو.", 12, C_ERR));
-        }
-        return wrap(card, false);
-    }
-
-    void startEdit(final int index, LinearLayout card, TextView code) {
-        Protocol.Msg m = msgs.get(index);
-        card.removeView(code);
-        final EditText ed = new EditText(this);
-        ed.setText(m.command);
-        ed.setTextColor(C_TEXT);
-        ed.setTypeface(Typeface.MONOSPACE);
-        ed.setTextSize(13);
-        ed.setBackground(round(0xFF0B0F14, 8));
-        ed.setPadding(dp(8), dp(8), dp(8), dp(8));
-        ed.setMaxLines(8);
-        card.addView(ed, 1);
-        ed.requestFocus();
-        toast("عدّل الأمر، من بعد دوس «حفظ التعديل».");
-        Button apply = smallButton("حفظ التعديل", C_ACC, Color.WHITE);
-        apply.setOnClickListener(v -> {
-            String c = ed.getText().toString().trim();
-            if (c.isEmpty()) {
-                toast("الأمر خاوي");
-                return;
-            }
-            m.command = c;
-            rebuildChat();
-        });
-        card.addView(apply);
-    }
-
-    Button smallButton(String label, int bg, int fg) {
-        Button b = button(label, bg, fg);
-        b.setTextSize(12);
-        b.setPadding(dp(10), dp(4), dp(10), dp(4));
-        b.setMinWidth(0);
-        b.setMinimumWidth(0);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.setMargins(0, 0, dp(6), 0);
-        b.setLayoutParams(lp);
-        return b;
-    }
-
-    View resultCard(Protocol.Msg m) {
-        LinearLayout card = new LinearLayout(this);
-        card.setOrientation(LinearLayout.VERTICAL);
-        card.setBackground(round(0xFF0B0F14, 12, 0xFF22303F, 1));
-        card.setPadding(dp(12), dp(10), dp(12), dp(10));
-        TextView head = tv("النتيجة · exit " + m.exitCode, 11, m.exitCode == 0 ? C_OK : C_ERR);
-        head.setTypeface(Typeface.DEFAULT_BOLD);
-        card.addView(head);
-        TextView out = tv(m.output, 12, 0xFFC8D3E0);
-        out.setTypeface(Typeface.MONOSPACE);
-        out.setTextIsSelectable(true);
-        out.setPadding(0, dp(6), 0, 0);
-        card.addView(out);
-        return wrap(card, false);
-    }
-
-    // ---------------------------------------------------------------- agent loop
-
-    void onSend() {
-        String text = input.getText().toString().trim();
-        if (text.isEmpty()) return;
-        if (busy) {
-            toast("تسنى شوية، الموديل باقي كايجاوب");
+    @Override
+    public void onRequestPermissionsResult(int code, String[] perms, int[] res) {
+        super.onRequestPermissionsResult(code, perms, res);
+        boolean ok = res.length > 0 && res[0] == 0;
+        if (code == REQ_MIC) {
+            if (ok) onMicTap();
+            else toast("بلا إذن الميكروفون ما نقدرش نسمعك.");
             return;
         }
+        toast(ok ? "تعطات الصلاحية. دوس «إعادة تشغيل الطرفية»." : "الصلاحية ما تعطاتش.");
+    }
+
+    // ---------------------------------------------------------------- sending
+
+    boolean noImagesOnce = false;
+
+    boolean hasImages() {
+        for (int i = msgs.size() - 1; i >= 0 && i > msgs.size() - 6; i--) {
+            JSONArray a = msgs.get(i).attachments();
+            for (int j = 0; j < a.length(); j++) {
+                JSONObject o = a.optJSONObject(j);
+                if (o != null && "image".equals(o.optString("kind"))) return true;
+            }
+        }
+        return false;
+    }
+
+    void onSend() {
+        if (busy) {
+            cancelled = true;
+            Llm.cancel();
+            sendBtn.setText("➤");
+            sendBtn.setEnabled(true);
+            toast("توقفت");
+            return;
+        }
+        String text = input.getText().toString().trim();
+        if (text.isEmpty() && pending.length() == 0) return;
+        Protocol.Msg m = new Protocol.Msg("user", text);
+        m.setAttachments(pending);
+        msgs.add(m);
+        if (chat != null) chat.add(msgs.size() - 1);
         input.setText("");
-        msgs.add(new Protocol.Msg("user", text));
-        rebuildChat();
+        pending = new JSONArray();
+        renderChips();
         callModel();
     }
 
     void callModel() {
         if (busy) return;
         busy = true;
-        sendBtn.setEnabled(false);
-        sendBtn.setText("…");
-        final JSONArray api = Protocol.toApiMessages(msgs, prefs.systemPrompt());
+        cancelled = false;
+        sendBtn.setEnabled(true);
+        sendBtn.setText("■");
+
+        final boolean withImages = prefs.vision() && !noImagesOnce && hasImages();
+        final JSONArray api = Protocol.toApiMessages(msgs, prefs.systemPrompt(), withImages,
+                linuxPath -> Attach.dataUrl(env.rootfsDir(), linuxPath));
+
+        final Protocol.Msg ph = new Protocol.Msg("assistant", "");
+        ph.streaming = true;
+        ph.ts = System.currentTimeMillis();
+        msgs.add(ph);
+        final int idx = msgs.size() - 1;
+        if (chat != null) chat.add(idx);
+        streamIndex = idx;
+
         final String base = prefs.baseUrl();
         final String key = prefs.apiKey();
         final String model = prefs.model();
         final int maxTokens = prefs.maxTokens();
         final int timeout = prefs.timeoutSec();
+        final boolean wantStream = prefs.stream();
+
         io.execute(() -> {
-            final Llm.Reply r = Llm.chat(base, key, model, api, maxTokens, timeout);
-            ui.post(() -> {
-                busy = false;
-                sendBtn.setEnabled(true);
-                sendBtn.setText("صيفط");
-                if (!r.ok) {
-                    addError(r.error);
-                    rebuildChat();
-                    return;
-                }
-                String answer = r.text;
-                List<String> cmds = Protocol.extractCommands(answer);
-                String bubble = Protocol.stripBlocks(answer);
-                if (!bubble.isEmpty()) {
-                    msgs.add(new Protocol.Msg("assistant", bubble));
-                } else if (cmds.isEmpty()) {
-                    msgs.add(new Protocol.Msg("assistant", answer));
-                }
-                for (String c : cmds) {
-                    Protocol.Msg m = new Protocol.Msg("assistant", "");
-                    m.kind = Protocol.KIND_CMD;
-                    m.command = c;
-                    m.status = "pending";
-                    msgs.add(m);
-                }
-                rebuildChat();
-            });
+            String local = askLocal();
+            if (local != null) {
+                ui.post(() -> finishModel(idx, local, null, withImages));
+                return;
+            }
+            Llm.chatStream(base, key, model, api, maxTokens, timeout, wantStream,
+                new Llm.StreamCb() {
+                    @Override
+                    public void onDelta(String text) {
+                        ui.post(() -> {
+                            if (streamIndex != idx) return;
+                            ph.text = ph.text + text;
+                            paintStream(idx);
+                        });
+                    }
+
+                    @Override
+                    public void onDone(String fullText, String error, boolean streamed) {
+                        ui.post(() -> finishModel(idx, fullText, error, withImages));
+                    }
+                });
         });
     }
 
-    /**
-     * The only way a command ever runs: the user taps تشغيل on the card.
-     *
-     * Do not add a "run without asking" setting, a trusted mode, or an auto-approve path here,
-     * in any future version. The command text comes from a model, and on the free keyless provider
-     * the prompt can be shaped by text that lands in the chat. An auto-run switch would be a hole
-     * we built ourselves. See the Rules section in README.md.
-     */
-    void approve(final int index) {
-        final Protocol.Msg m = msgs.get(index);
-        if (!"pending".equals(m.status)) return;
-        if (env.busy()) {
-            toast("كاين أمر باقي كايدور. تسنى ولا دوس «إيقاف».");
-            return;
+    // ---------------------------------------------------------------- local opencode
+
+    Boolean ocInstalled;
+
+    /** True when an opencode binary exists inside the Linux. Checked once per app run. */
+    boolean localReady() {
+        if (ocInstalled == null) {
+            String out = runCapture("command -v opencode >/dev/null 2>&1 && echo OC_YES || echo OC_NO", 20);
+            ocInstalled = out != null && out.contains("OC_YES");
         }
-        if (!env.alive()) {
-            m.status = "failed";
-            addError("الطرفية ماشي خدامة. دوز لتاب الطرفية ودوس «إيقاف» باش نعاود نشغلها.");
-            rebuildChat();
-            return;
-        }
-        m.status = "running";
-        runningCard = m;
-        runningOut.setLength(0);
-        runningFor = RUN_CHAT;
-        appendTerm("$ " + m.command + "\n");
-        rebuildChat();
+        return ocInstalled;
+    }
+
+    /** Runs one command and returns its output, or null when the shell is not usable. Worker thread. */
+    String runCapture(String cmd, int timeoutSec) {
+        if (!env.alive() || env.busy()) return null;
+        Capture c = new Capture();
+        capture = c;
         try {
-            env.exec(m.command);
+            env.exec(cmd);
         } catch (Throwable t) {
-            runningFor = RUN_NONE;
-            m.status = "failed";
-            addError("ما قدرتش نشغل الأمر: " + t.getMessage());
-            rebuildChat();
+            capture = null;
+            return null;
+        }
+        try {
+            if (!c.latch.await(timeoutSec, java.util.concurrent.TimeUnit.SECONDS)) {
+                capture = null;
+                return null;
+            }
+        } catch (InterruptedException e) {
+            capture = null;
+            return null;
+        }
+        capture = null;
+        synchronized (c.out) {
+            return c.out.toString();
+        }
+    }
+
+    /** One turn through the local opencode. Null when it is not installed or produced nothing. */
+    String askLocal() {
+        if (!localReady()) return null;
+        String prompt = buildLocalPrompt();
+        String raw = runCapture("opencode run " + shellQuote(prompt), 300);
+        if (raw == null) return null;
+        String clean = cleanOpencode(raw);
+        return clean.isEmpty() ? null : clean;
+    }
+
+    String buildLocalPrompt() {
+        StringBuilder sb = new StringBuilder();
+        sb.append(prefs.systemPrompt()).append("\n\n");
+        int from = Math.max(0, msgs.size() - 12);
+        for (int i = from; i < msgs.size(); i++) {
+            Protocol.Msg m = msgs.get(i);
+            if (Protocol.KIND_CMD.equals(m.kind)) continue;
+            if (Protocol.KIND_RESULT.equals(m.kind)) {
+                sb.append("نتيجة الأمر:\n").append(Protocol.clip(m.output, 2000)).append("\n\n");
+            } else if ("user".equals(m.role)) {
+                sb.append("المستخدم: ").append(m.text).append("\n\n");
+            } else if (!m.streaming) {
+                sb.append("نتي: ").append(m.text).append("\n\n");
+            }
+        }
+        sb.append("جاوب على آخر رسالة ديال المستخدم. بالدارجة، بلا حشو.\n");
+        return sb.toString();
+    }
+
+    static String shellQuote(String s) {
+        return "'" + s.replace("'", "'\\''") + "'";
+    }
+
+    static String cleanOpencode(String raw) {
+        String text = Env.stripAnsi(raw);
+        StringBuilder sb = new StringBuilder();
+        for (String line : text.split("\n")) {
+            if (line.trim().startsWith("> ")) continue;
+            sb.append(line).append("\n");
+        }
+        return sb.toString().trim();
+    }
+
+    /** Offers the one-time install as a normal command card, so he still approves it himself. */
+    void offerOpencode() {
+        Protocol.Msg m = new Protocol.Msg("assistant", "");
+        m.kind = Protocol.KIND_CMD;
+        m.command = "apt-get update; apt-get install -y curl ca-certificates; "
+                + "curl -fL -o /tmp/oc.tgz https://registry.npmjs.org/@opencode/cli-linux-arm64/-/cli-linux-arm64-2.7.0.tgz "
+                + "&& mkdir -p /usr/local/lib/opencode && tar xzf /tmp/oc.tgz -C /usr/local/lib/opencode --strip-components=1 "
+                + "&& chmod +x /usr/local/lib/opencode/bin/opencode "
+                + "&& ln -sf /usr/local/lib/opencode/bin/opencode /usr/local/bin/opencode && opencode --version";
+        m.status = "pending";
+        m.ts = System.currentTimeMillis();
+        msgs.add(m);
+        if (chat != null) chat.rebuildAll();
+        ocInstalled = null;
+        toast("دوس «تشغيل» باش ننصب opencode (تحميل ~130 ميغا، مرة وحدة).");
+    }
+
+    void paintStream(final int idx) {
+        long now = System.currentTimeMillis();
+        if (now - lastStreamPaint < 80) {
+            if (streamPaintQueued) return;
+            streamPaintQueued = true;
+            ui.postDelayed(() -> {
+                streamPaintQueued = false;
+                lastStreamPaint = System.currentTimeMillis();
+                if (chat != null) chat.update(idx);
+            }, 90);
             return;
         }
-        ui.postDelayed(() -> {
-            if (runningFor == RUN_CHAT && runningCard == m) {
-                runningFor = RUN_NONE;
-                m.status = "failed";
-                addError("الأمر طوّل بزاف (أكثر من 5 دقايق). دوز لتاب الطرفية ودوس «إيقاف» إلا بغيتي تحبسو.");
-                rebuildChat();
+        lastStreamPaint = now;
+        if (chat != null) chat.update(idx);
+    }
+
+    void finishModel(int idx, String fullText, String error, boolean withImages) {
+        Protocol.Msg ph = msgs.get(idx);
+        ph.streaming = false;
+        if (cancelled) {
+            cancelled = false;
+            busy = false;
+            sendBtn.setEnabled(true);
+            sendBtn.setText("➤");
+            if (ph.text.trim().isEmpty()) {
+                msgs.remove(idx);
+                if (chat != null) chat.rebuildAll();
+            } else {
+                ph.text = ph.text + "\n\n_(توقف)_";
+                if (chat != null) chat.update(idx);
             }
-        }, 300000);
+            return;
+        }
+
+        if (error != null) {
+            if (withImages && looksLikeImageError(error)) {
+                noImagesOnce = true;
+                msgs.remove(idx);
+                if (chat != null) chat.rebuildAll();
+                addError("الموديل ما قبلش الصورة. صيفطتها ليه كمسار فقط، وهو كايقدر يفحصها بالأوامر.\n"
+                        + "إلا بغيتي موديل كايشوف التصاوير، بدل الموديل من الإعدادات.");
+                busy = false;
+                sendBtn.setEnabled(true);
+                sendBtn.setText("➤");
+                callModel();
+                return;
+            }
+            ph.kind = Protocol.KIND_ERROR;
+            ph.text = error;
+            busy = false;
+            sendBtn.setEnabled(true);
+            sendBtn.setText("➤");
+            if (chat != null) chat.update(idx);
+            if ((error.contains("429") || error.contains("opencode"))
+                    && (ocInstalled == null || !ocInstalled)) {
+                offerOpencode();
+            }
+            return;
+        }
+
+        noImagesOnce = false;
+        String text = fullText != null && !fullText.trim().isEmpty() ? fullText : ph.text;
+        ph.text = text;
+        if (text.trim().isEmpty()) {
+            ph.kind = Protocol.KIND_ERROR;
+            ph.text = "الموديل رجّع جواب خاوي.";
+            if (chat != null) chat.update(idx);
+            busy = false;
+            sendBtn.setEnabled(true);
+            sendBtn.setText("➤");
+            return;
+        }
+
+        List<String> cmds = Protocol.extractCommands(text);
+        String bubble = Protocol.stripBlocks(text);
+        if (cmds.isEmpty()) {
+            ph.text = text;
+        } else if (!bubble.isEmpty()) {
+            ph.text = bubble;
+        } else {
+            msgs.remove(idx);
+        }
+        if (chat != null) chat.rebuildAll();
+
+        for (String c : cmds) {
+            Protocol.Msg m = new Protocol.Msg("assistant", "");
+            m.kind = Protocol.KIND_CMD;
+            m.command = c;
+            m.status = "pending";
+            m.ts = System.currentTimeMillis();
+            msgs.add(m);
+        }
+        if (!cmds.isEmpty() && chat != null) chat.rebuildAll();
+        busy = false;
+        sendBtn.setEnabled(true);
+        sendBtn.setText("➤");
+        saveChat();
+    }
+
+    boolean looksLikeImageError(String e) {
+        String s = e.toLowerCase();
+        return s.contains("image") || s.contains("vision") || s.contains("image_url")
+                || s.contains("does not support") || s.contains("invalid content")
+                || s.contains("multimodal") || s.contains("400");
     }
 
     void addError(String text) {
         Protocol.Msg e = new Protocol.Msg("assistant", text);
         e.kind = Protocol.KIND_ERROR;
         msgs.add(e);
+        if (chat != null) chat.add(msgs.size() - 1);
     }
 
     boolean hasPendingCmd() {
@@ -865,23 +1071,343 @@ public class MainActivity extends Activity implements Env.Listener {
         return false;
     }
 
+    // ---------------------------------------------------------------- approval
+
+    @Override
+    public void onApprove(int index) {
+        final Protocol.Msg m = msgs.get(index);
+        if (!"pending".equals(m.status)) return;
+        if (env.busy()) {
+            toast("كاين أمر باقي كايدور. تسنى ولا دوس «إيقاف».");
+            return;
+        }
+        if (!env.alive()) {
+            m.status = "failed";
+            addError("الطرفية ماشي خدامة. دوز لتاب الطرفية ودوس «إيقاف» باش نعاود نشغلها.");
+            if (chat != null) chat.rebuildAll();
+            return;
+        }
+        m.status = "running";
+        runningCard = m;
+        runningOut.setLength(0);
+        runningFor = RUN_CHAT;
+        appendTerm("$ " + m.command + "\n");
+        if (chat != null) chat.update(index);
+        try {
+            env.exec(m.command);
+        } catch (Throwable t) {
+            runningFor = RUN_NONE;
+            m.status = "failed";
+            addError("ما قدرتش نشغل الأمر: " + t.getMessage());
+            if (chat != null) chat.rebuildAll();
+            return;
+        }
+        ui.postDelayed(() -> {
+            if (runningFor == RUN_CHAT && runningCard == m) {
+                runningFor = RUN_NONE;
+                m.status = "failed";
+                addError("الأمر طوّل بزاف (أكثر من 5 دقايق). دوز لتاب الطرفية ودوس «إيقاف» إلا بغيتي تحبسو.");
+                if (chat != null) chat.rebuildAll();
+            }
+        }, 300000);
+    }
+
+    @Override
+    public void onEdit(int index) {
+        final Protocol.Msg m = msgs.get(index);
+        final EditText ed = new EditText(this);
+        ed.setText(m.command);
+        ed.setTextColor(Ui.TEXT);
+        ed.setTypeface(Typeface.MONOSPACE);
+        ed.setTextSize(13);
+        ed.setBackground(Ui.round(Ui.SURFACE_2, 8, this));
+        ed.setPadding(dp(10), dp(8), dp(10), dp(8));
+        ed.setMinLines(3);
+        new AlertDialog.Builder(this)
+                .setTitle("عدّل الأمر")
+                .setView(ed)
+                .setPositiveButton("حفظ", (d, w) -> {
+                    String c = ed.getText().toString().trim();
+                    if (c.isEmpty()) {
+                        toast("الأمر خاوي");
+                        return;
+                    }
+                    m.command = c;
+                    if (chat != null) chat.update(index);
+                    saveChat();
+                })
+                .setNegativeButton("إلغاء", null)
+                .show();
+    }
+
+    @Override
+    public void onReject(int index) {
+        Protocol.Msg m = msgs.get(index);
+        m.status = "rejected";
+        Protocol.Msg res = new Protocol.Msg("user", "");
+        res.kind = Protocol.KIND_RESULT;
+        res.output = "(المستخدم رفض تنفيذ هاد الأمر)";
+        res.exitCode = -1;
+        msgs.add(res);
+        if (chat != null) chat.rebuildAll();
+        if (!hasPendingCmd()) callModel();
+    }
+
+    @Override
+    public void onRetry(int index) {
+        callModel();
+    }
+
+    @Override
+    public void onCopy(String text) {
+        try {
+            ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+            cm.setPrimaryClip(ClipData.newPlainText("MedBack", text));
+            toast("تنسخ");
+        } catch (Throwable t) {
+            toast("ما قدرتش ننسخ");
+        }
+    }
+
+    @Override
+    public void onOpenLink(String url) {
+        try {
+            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
+        } catch (Throwable t) {
+            toast("ما قدرتش نفتح الرابط");
+        }
+    }
+
+    @Override
+    public void onAttachmentTap(JSONObject att) {
+        String linux = att.optString("linux", "");
+        toast("داخل اللينكس: " + linux);
+    }
+
+    // ---------------------------------------------------------------- attachments
+
+    void attachMenu() {
+        String[] items = {"صورة", "فيديو", "ملف", "تسجيل صوتي"};
+        new AlertDialog.Builder(this)
+                .setItems(items, (d, which) -> {
+                    if (which == 0) pick("image/*", "image");
+                    else if (which == 1) pick("video/*", "video");
+                    else if (which == 2) pick("*/*", "file");
+                    else onRecordToggle();
+                })
+                .show();
+    }
+
+    void pick(String mime, String kind) {
+        pickKind = kind;
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.setType(mime);
+        try {
+            startActivityForResult(i, REQ_PICK);
+        } catch (Throwable t) {
+            toast("ما لقيتش تطبيق للاختيار");
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int req, int res, Intent data) {
+        super.onActivityResult(req, res, data);
+        if (req != REQ_PICK || res != RESULT_OK || data == null || data.getData() == null) return;
+        final Uri uri = data.getData();
+        final String kind = pickKind;
+        toast("كاننسخ الملف…");
+        io.execute(() -> {
+            try {
+                JSONObject o = Attach.importFile(this, uri, env.rootfsDir(), kind);
+                ui.post(() -> {
+                    pending.put(o);
+                    renderChips();
+                    toast("تزاد: " + o.optString("name"));
+                });
+            } catch (Throwable t) {
+                ui.post(() -> toast("فشل النسخ: " + t.getMessage()));
+            }
+        });
+    }
+
+    void renderChips() {
+        chipsRow.removeAllViews();
+        if (pending.length() == 0) {
+            chipsScroll.setVisibility(View.GONE);
+            return;
+        }
+        chipsScroll.setVisibility(View.VISIBLE);
+        for (int i = 0; i < pending.length(); i++) {
+            final int idx = i;
+            final JSONObject o = pending.optJSONObject(i);
+            if (o == null) continue;
+            LinearLayout chip = new LinearLayout(this);
+            chip.setOrientation(LinearLayout.HORIZONTAL);
+            chip.setGravity(Gravity.CENTER_VERTICAL);
+            chip.setBackground(Ui.round(Ui.SURFACE_2, 12, this));
+            chip.setPadding(dp(10), dp(6), dp(6), dp(6));
+            String kind = o.optString("kind", "file");
+            String icon = "image".equals(kind) ? "🖼" : "video".equals(kind) ? "🎬" : "audio".equals(kind) ? "🎧" : "📄";
+            chip.addView(tv(icon + " " + o.optString("name"), 11.5f, Ui.TEXT));
+            Button x = new Button(this);
+            x.setText("✕");
+            x.setTextSize(11);
+            x.setTextColor(Ui.DIM);
+            x.setAllCaps(false);
+            x.setBackgroundColor(Color.TRANSPARENT);
+            x.setMinWidth(0);
+            x.setMinimumWidth(0);
+            x.setMinHeight(0);
+            x.setMinimumHeight(0);
+            x.setPadding(dp(8), 0, dp(4), 0);
+            x.setOnClickListener(v -> {
+                JSONArray next = new JSONArray();
+                for (int j = 0; j < pending.length(); j++) {
+                    if (j != idx) next.put(pending.opt(j));
+                }
+                pending = next;
+                renderChips();
+            });
+            chip.addView(x);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.setMargins(0, 0, dp(6), 0);
+            chipsRow.addView(chip, lp);
+        }
+    }
+
+    // ---------------------------------------------------------------- voice
+
+    void onMicTap() {
+        if (voice.isRecording()) {
+            stopRecordingAndAttach();
+            return;
+        }
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQ_MIC);
+            return;
+        }
+        if (voice.isListening()) {
+            voice.stopListening();
+            micBtn.setText("🎤");
+            return;
+        }
+        micBtn.setText("●");
+        voice.listen(this, new Voice.Cb() {
+            @Override
+            public void onPartial(String text) {
+                input.setText(text);
+                input.setSelection(input.getText().length());
+            }
+
+            @Override
+            public void onFinal(String text) {
+                micBtn.setText("🎤");
+                String existing = input.getText().toString().trim();
+                String merged = existing.isEmpty() ? text : existing + " " + text;
+                input.setText(merged);
+                input.setSelection(input.getText().length());
+                toast("راجع النص قبل ما تصيفط.");
+            }
+
+            @Override
+            public void onError(String message, boolean canRecord) {
+                micBtn.setText("🎤");
+                if (!canRecord) {
+                    toast(message);
+                    return;
+                }
+                new AlertDialog.Builder(MainActivity.this)
+                        .setTitle("التحويل ما نجحش")
+                        .setMessage(message + "\n\nبغيتي نسجل الصوت ونديرو فالمجلد ديال اللينكس باش الوكيل يخدم بيه؟")
+                        .setPositiveButton("سجل الصوت", (d, w) -> startRecording())
+                        .setNegativeButton("لا", null)
+                        .show();
+            }
+
+            @Override
+            public void onRecordingStarted() {
+            }
+
+            @Override
+            public void onRecordingStopped(File file, long millis) {
+            }
+        });
+    }
+
+    void onRecordToggle() {
+        if (voice.isRecording()) {
+            stopRecordingAndAttach();
+            return;
+        }
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQ_MIC);
+            return;
+        }
+        startRecording();
+    }
+
+    void startRecording() {
+        try {
+            voice.startRecording(this, Attach.filesDir(env.rootfsDir()));
+            micBtn.setText("■");
+            micBtn.setBackground(Ui.round(0xFF3A1620, 20, this));
+            toast("كانسجل… دوس على الميكرو مرة أخرى باش نحبس.");
+        } catch (Throwable t) {
+            toast("ما قدرتش نبدا التسجيل: " + t.getMessage());
+        }
+    }
+
+    void stopRecordingAndAttach() {
+        final File f = voice.stopRecording();
+        micBtn.setText("🎤");
+        micBtn.setBackground(Ui.round(Ui.SURFACE_2, 20, this));
+        if (f == null) {
+            toast("ما تسجل حتى حاجة");
+            return;
+        }
+        io.execute(() -> {
+            try {
+                JSONObject o = Attach.register(env.rootfsDir(), f, "audio");
+                o.put("duration", Voice.duration(voice.lastMillis()));
+                ui.post(() -> {
+                    pending.put(o);
+                    renderChips();
+                    toast("تسجل الصوت (" + Voice.duration(voice.lastMillis()) + "). زيدو مع الرسالة ولا صيفطو.");
+                });
+            } catch (Throwable t) {
+                ui.post(() -> toast("فشل: " + t.getMessage()));
+            }
+        });
+    }
+
     // ---------------------------------------------------------------- shell events
 
     @Override
     public void onOutput(String text) {
+        Capture c = capture;
+        if (c != null) {
+            synchronized (c.out) {
+                c.out.append(text);
+            }
+        }
         ui.post(() -> {
             appendTerm(text);
             if (runningFor == RUN_CHAT) {
                 runningOut.append(text);
-                if (runningOut.length() > 60000) {
-                    runningOut.delete(0, runningOut.length() - 60000);
-                }
+                if (runningOut.length() > 60000) runningOut.delete(0, runningOut.length() - 60000);
             }
         });
     }
 
     @Override
     public void onExit(int code) {
+        Capture c = capture;
+        if (c != null) {
+            c.code = code;
+            c.latch.countDown();
+        }
         ui.post(() -> {
             if (runningFor == RUN_CHAT && runningCard != null) {
                 Protocol.Msg card = runningCard;
@@ -890,14 +1416,16 @@ public class MainActivity extends Activity implements Env.Listener {
                 runningFor = RUN_NONE;
                 Protocol.Msg res = new Protocol.Msg("user", "");
                 res.kind = Protocol.KIND_RESULT;
+                res.command = card.command;
                 String out = runningOut.toString().trim();
                 res.output = out.isEmpty() ? "(بلا خرج)" : out;
                 res.exitCode = code;
                 runningOut.setLength(0);
                 msgs.add(res);
-                rebuildChat();
+                if (chat != null) chat.rebuildAll();
                 if (!hasPendingCmd()) callModel();
             } else {
+                probePending = false;
                 appendTerm("\n[exit " + code + "]\n");
             }
         });
@@ -913,21 +1441,17 @@ public class MainActivity extends Activity implements Env.Listener {
                     && reason.equals(msgs.get(msgs.size() - 1).text);
             if (!lastIsSame && runningFor == RUN_NONE) {
                 addError(reason + "\nدوز لتاب الطرفية ودوس «إيقاف» باش نعاود نشغل اللينكس.");
-                rebuildChat();
             }
             if (runningFor == RUN_CHAT && runningCard != null) {
                 runningCard.status = "failed";
                 runningCard = null;
                 runningFor = RUN_NONE;
-                addError("الطرفية تسدات والأمر ما كملش. دوز لتاب الطرفية ودوس «إيقاف» باش نعاود نشغلها.");
-                rebuildChat();
+                addError("الطرفية تسدات والأمر ما كملش. دوز لتاب الطرفية ودوس «إيقاف».");
             }
         });
     }
 
-    // ---------------------------------------------------------------- terminal tab
-
-    boolean renderPending = false;
+    // ---------------------------------------------------------------- terminal
 
     void appendTerm(String s) {
         termLog.append(s);
@@ -943,7 +1467,7 @@ public class MainActivity extends Activity implements Env.Listener {
     void renderTerminal() {
         if (termBox == null) return;
         termBox.removeAllViews();
-        TextView t = tv(termLog.toString(), 12, 0xFFC8D3E0);
+        TextView t = tv(termLog.toString(), 12, 0xFFC3D2E6);
         t.setTypeface(Typeface.MONOSPACE);
         t.setTextIsSelectable(true);
         termBox.addView(t);
@@ -955,7 +1479,7 @@ public class MainActivity extends Activity implements Env.Listener {
         if (cmd.isEmpty()) return;
         if (!env.alive()) {
             appendTerm("[الطرفية واقفة، كانعاود نشغلها…]\n");
-            env.start(this);
+            if (env.start(this)) probe();
             return;
         }
         if (env.busy()) {
@@ -1000,8 +1524,7 @@ public class MainActivity extends Activity implements Env.Listener {
             byte[] buf = new byte[(int) f.length()];
             int n = in.read(buf);
             in.close();
-            String s = new String(buf, 0, Math.max(0, n), "UTF-8");
-            JSONArray arr = new JSONArray(s);
+            JSONArray arr = new JSONArray(new String(buf, 0, Math.max(0, n), "UTF-8"));
             msgs.clear();
             for (int i = 0; i < arr.length(); i++) {
                 Protocol.Msg m = Protocol.Msg.fromJson(arr.getJSONObject(i));
@@ -1016,10 +1539,9 @@ public class MainActivity extends Activity implements Env.Listener {
 
     void seed() {
         msgs.add(new Protocol.Msg("assistant",
-                "أهلا محمد. أنا MedBack، واللينكس ديالك دابا داخل التطبيق، ماشي تطبيق آخر.\n\n"
-                        + "عندك Debian صغير كايدور بـ proot: bash، apt، python، git، ffmpeg. كل أمر كنقترحو كايبان ليك هنا، "
-                        + "وما كايتنفذش حتى تدوس «تشغيل».\n\n"
-                        + "دابا كاتخدم بالموديل المجاني بلا مفتاح. منين بغيتي تحط المفتاح ديالك (أي مزود متوافق مع OpenAI) دير من الإعدادات.\n\n"
-                        + "كتب ليا شنو بغيتي نديرو، ولا دوز لتاب الطرفية وكتب الأوامر بيدك."));
+                "أهلا محمد. أنا MedBack، واللينكس ديالك داخل التطبيق.\n\n"
+                        + "تقدر تكتب، ولا تسجل بالصوت، ولا تصيفط صورة ولا فيديو ولا ملف. "
+                        + "كل أمر كنقترحو كايبان ليك فكارت، وما كايتنفذش حتى تدوس «تشغيل».\n\n"
+                        + "دابا كاتخدم بالموديل المجاني بلا مفتاح. منين بغيتي، حط المفتاح ديالك من الإعدادات."));
     }
 }

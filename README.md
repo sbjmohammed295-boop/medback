@@ -24,6 +24,18 @@ keyless provider, and not after the user adds their own API key. Commands come f
 free provider the prompt can be shaped by text that lands in the chat, so an auto-run switch would be
 a hole built on purpose. If a request for one ever arrives, it goes to the main agent, not into a build.
 
+
+## What is new in 0.3.0
+
+- **شات بحال التطبيقات الكبار**: فقاعات، وقت، فصل واضح بين نتا وMedBack، Markdown (عناوين، قوائم، اقتباس، جداول)،
+  بلوكات كود فيها زر «نسخ»، والجواب كايوصل حرف بحرف (streaming) إلا كان المزود كايدعمو.
+- **الصوت**: زر الميكرو كايحوّل الكلام لنص فالتطبيق (محوّل أندرويد) وكايحطو فخانة الكتابة باش تراجعو قبل الإرسال.
+  إلا ما كانش محوّل عربي فالتيليفون، التطبيق كايقولها ليك وكايعرض ليك تسجل الصوت؛ التسجيل كايتحط فـ /root/files
+  وكايتزاد مع الرسالة. المحوّل ديال أندرويد ما كايرجعش ملف الصوت، حنا ما كانخترعوش نص.
+- **الصور والفيديو والملفات**: كلشي كايتنسخ لـ /root/files. التصاوير كاتوصل للموديل كصورة إلا فعّلتي
+  «الموديل كايشوف التصاوير»؛ وإلا، ولا إلا رفض، التطبيق كايقول ليك وكايعطي الموديل المسار باش يفحصها بالأوامر.
+- **apt كايخدم**: زر «نصّب git/python/ffmpeg» كايحط أمر جاهز، ونتا اللي كاتدوس «تشغيل».
+
 ## Build
 
 بلا Gradle. aapt2 + javac + d8 + zipalign + apksigner.
